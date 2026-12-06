@@ -1,29 +1,20 @@
 #include "display_ui.h"
-#include "FreeSerifItalic12pt7b.h"
-#include "FreeSerifItalic9pt7b.h"
+#include "ui_gfx.h"
 
-#define C_BG      0x0000
-#define C_CARD    0x18E3
-#define C_BORDER  0x3186
-#define C_MUTED   0x7BEF
-#define C_TEXT    0xFFFF
-#define C_GREEN   0x07E0
-#define C_CYAN    0x07FF
-#define C_ORANGE  0xFD20
-#define C_RED     0xF800
-#define C_YELLOW  0xFFE0
-#define C_BLUE    0x3CD7
+using namespace UiGfx;
 
 #define CW 240
 #define CH 156
 #define STRIP_Y 156
 
-static const char *MODE_NAMES_REMOTE[MODE_COUNT] = {"NORMAL", "CRAWL", "CRUISE", "SPORT", "FIELD", "HEAD-LOCK", "DRIFT", "ORBIT", "TANK", "AUTO"};
+static const char *MODE_NAMES_REMOTE[MODE_COUNT] = {
+  "NORMAL", "CRAWL", "CRUISE", "SPORT", "FIELD", "HEAD-LCK", "DRIFT", "ORBIT", "TANK", "AUTO"
+};
 static const char *AUTO_STATE_WORDS[12] = {
   "CRUISE", "THINKING", "PLANNING", "AVOID", "AVOID", "CREEP",
   "STUCK", "REVERSE", "ESCAPE", "PIVOT", "WALL", "REFLEX"
 };
-static const char *AIR_AXIS_NAMES[6] = {"Std (P/R)", "Swap (R/P)", "Inv Pitch", "Inv Roll", "Inv Both", "Swap Inv"};
+static const char *AIR_AXIS_NAMES[6] = {"Std P/R", "Swap R/P", "Inv Pit", "Inv Rol", "Inv Both", "Swap Inv"};
 static const char *DEV_NAMES[DEV_COUNT] = {"MECANUM", "ARM 6-DOF", "2WD ROVER"};
 static const char *R2WD_MODE_NAMES[4] = {"MANUAL", "S-CURVE", "EYES-CLS", "AUTO-NAV"};
 static const uint8_t R2WD_MODE_CYCLE[6] = {
@@ -37,28 +28,24 @@ static uint8_t r2wdModeStep(uint8_t mode, int dir) {
   idx = (idx + (dir > 0 ? 1 : 5)) % 6;
   return R2WD_MODE_CYCLE[idx];
 }
+
 static const char *ARM_CTRL_NAMES[4] = {"Joint Jog", "Cartesian", "Air Tilt", "Presets"};
 static const char *ARM_JOINT_NAMES[6] = {"J1 Base", "J2 Shld", "J3 Elbw", "J4 WrPit", "J5 WrRol", "J6 Claw"};
 static const char *ARM_PRESET_NAMES[7] = {"Home", "Candle", "Pick", "Grasp", "Place L", "Place R", "Stow"};
-
-static const char *ARM_CAL_REF_NAMES[5] = {"-90 deg", "-45 deg", "0 (Ctr)", "+45 deg", "+90 deg"};
+static const char *ARM_CAL_REF_NAMES[5] = {"-90\x7F", "-45\x7F", "0\x7F Ctr", "+45\x7F", "+90\x7F"};
 static const char *ARM_CLAW_MODE_NAMES[3] = {"180 POS", "360 CONT", "360 STOP"};
-
-static uint16_t r2wdRangeCol(uint16_t mm) {
-  if (mm < 250) return C_RED;
-  if (mm <= 600) return C_ORANGE;
-  return C_GREEN;
-}
 
 static const char *r2wdModeLabel(uint8_t mode) {
   if (mode == R2WD_MODE_TABLE) return "TABLE";
   if (mode == R2WD_MODE_AUTO_MAP) return "AUTO MAP";
+  if (mode == R2WD_MODE_ROS2_NAV) return "ROS2 NAV";
+  if (mode == R2WD_MODE_SEMI_AUTO) return "SEMI-AUTO";
   return (mode < 4) ? R2WD_MODE_NAMES[mode] : (mode == R2WD_MODE_ESTOP ? "E-STOP" : "BENCH");
 }
 
 static const char *MENU_ITEMS[DisplayUI::MENU_ITEM_COUNT] = {
   "Target Device", "Arm Ctrl Mode", "Arm Sel Joint", "Arm Preset",
-  "Cal Ref Angle", "Servo Trim us", "J6 Claw Mode", "Claw Stroke ms", "Claw Jog/Zero",
+  "Cal Ref Angle", "Servo Trim us", "J6 Claw Mode", "Claw Stroke", "Claw Jog/Zero",
   "Drive Mode", "Semi-Auto Mode", "Auto Speed", "Crash Protect", "Control Input", "Air Gyro Axis", "Speed Limit", "Deadzone", "Expo Curve",
   "Trim Fwd/Back", "Trim Strafe", "Trim Yaw", "Gyro Smooth", "Brightness",
   "Haptics", "Haptic Str",
@@ -66,7 +53,7 @@ static const char *MENU_ITEMS[DisplayUI::MENU_ITEM_COUNT] = {
   "Cal Joystick", "Cal Air Tilt", "Level Rover", "Zero Yaw",
   "2WD Mode", "2WD Max PWM", "2WD 360 Scan", "2WD Ret Home", "2WD Mag Fuse",
   "2WD Inv Left", "2WD Inv Right", "2WD Rear Guard",
-  "Save Settings", "Exit", "2WD ToF View"
+  "Save Settings", "Exit Menu", "2WD ToF View", "UI Theme"
 };
 
 void DisplayUI::begin() {
@@ -80,22 +67,34 @@ void DisplayUI::begin() {
   digitalWrite(LCD_DC_PIN, HIGH);
 
   bus = new Arduino_ESP32SPI(LCD_DC_PIN, GFX_NOT_DEFINED, LCD_SCLK_PIN, LCD_MOSI_PIN);
-  // Rotation 2 (180 deg): damaged top 8 mm becomes the bottom info strip. 240x240 needs row offset 80 on rot 2/3.
+  // Rotation 2 (180 deg): damaged top 8 mm becomes the bottom dock (y >= 156).
   tft = new Arduino_ST7789(bus, LCD_RST_PIN, 2, true, LCD_WIDTH, LCD_HEIGHT, 0, 0, 0, 80);
   tft->begin(80000000);
   tft->invertDisplay(false);
-  tft->fillScreen(C_BG);
 
-  canvas = new Arduino_Canvas(CW, CH, tft, 0, 0);
-  canvas->begin(GFX_SKIP_OUTPUT_BEGIN);
+  canvas = new Arduino_Canvas(LCD_WIDTH, LCD_HEIGHT, tft, 0, 0);
+  if (!canvas->begin(GFX_SKIP_OUTPUT_BEGIN) || !canvas->getFramebuffer()) {
+    delete canvas;
+    canvas = new Arduino_Canvas(CW, CH, tft, 0, 0);
+    canvas->begin(GFX_SKIP_OUTPUT_BEGIN);
+  }
 
-  tft->setTextColor(C_GREEN); tft->setTextSize(2);
-  tft->setCursor(40, 60); tft->print("S3 ROVER HUD");
-  tft->setTextSize(1); tft->setTextColor(C_TEXT);
-  tft->setCursor(70, 90); tft->print("booting...");
-  delay(500);
-  tft->fillScreen(C_BG);
-  setBacklight(100);
+  uint16_t *fb = canvas ? canvas->getFramebuffer() : nullptr;
+  const UiThemePalette &th = uiTheme(THEME_OBSIDIAN);
+  if (fb) {
+    fillRectVGrad(fb, 0, 0, FB_W, FB_H, th.bg, th.bgGradBot);
+    drawCircleAA(fb, 120.0f, 82.0f, 44.0f, th.border, 190);
+    drawCircleAA(fb, 120.0f, 82.0f, 32.0f, th.accent, 140);
+    drawTextAA(fb, FONT_HERO, 120, 62, "AETHER RC", th.text, ALIGN_CENTER);
+    drawTextAA(fb, FONT_MICRO, 120, 88, "ESP32-S3 FLIGHT DECK", th.accent, ALIGN_CENTER);
+    drawCapsuleBar(fb, 60, 114, 120, 6, 0.72f, th.card, th.accent);
+    drawTextAA(fb, FONT_MICRO, 120, 178, "INITIALIZING TELEMETRY...", th.textMuted, ALIGN_CENTER);
+    canvas->flush();
+    delay(320);
+  } else {
+    tft->fillScreen(0x0000);
+  }
+  setBacklight(85);
 }
 
 void DisplayUI::setBacklight(uint8_t percent) {
@@ -103,44 +102,50 @@ void DisplayUI::setBacklight(uint8_t percent) {
 }
 
 void DisplayUI::bar(int x, int y, int w, int h, int val, int maxv, uint16_t col) {
-  canvas->drawRect(x, y, w, h, C_BORDER);
-  int f = constrain((long)val * (w - 2) / maxv, 0, w - 2);
-  if (f > 0) canvas->fillRect(x + 1, y + 1, f, h - 2, col);
+  uint16_t *fb = canvas ? canvas->getFramebuffer() : nullptr;
+  if (!fb) return;
+  float frac = (maxv > 0) ? ((float)val / (float)maxv) : 0.0f;
+  drawCapsuleBar(fb, x, y, w, h, frac, rgb565(22, 30, 42), col);
 }
 
-void DisplayUI::drawHeader(const RemoteTelemetry &tm, const char *title) {
-  canvas->fillRect(0, 0, CW, 14, C_BG);
-  canvas->drawFastHLine(0, 14, CW, C_BORDER);
-  canvas->setTextSize(1);
-  canvas->setTextColor(tm.devMode == DEV_ARM ? C_ORANGE : (tm.devMode == DEV_ROVER2WD ? C_GREEN : C_CYAN));
-  canvas->setCursor(4, 3); canvas->print(title);
+void DisplayUI::drawHeader(const RemoteTelemetry &tm, const char *title, int pageIdx, int pageCount) {
+  uint16_t *fb = canvas->getFramebuffer();
+  const UiThemePalette &th = uiTheme(tm.uiTheme);
+  if (!fb) return;
 
-  // Persistent navigation hint visible across all views
-  canvas->setTextColor(C_MUTED);
-  canvas->setCursor(68, 3);
-  canvas->print(inMenu ? "HOLD:EXIT" : "HOLD:MENU");
+  fillRectVGrad(fb, 0, 0, FB_W, 17, th.card, th.bg);
+  drawHLine(fb, 0, 17, FB_W, th.border, 220);
+
+  uint16_t devCol = (tm.devMode == DEV_ARM) ? th.warn : ((tm.devMode == DEV_ROVER2WD) ? th.accent : th.ok);
+  fillRoundRectAA(fb, 4, 4, 3, 10, 1, devCol, devCol);
+  drawTextAA(fb, FONT_UI, 10, 3, title, th.text, ALIGN_LEFT);
+
+  if (pageIdx >= 0 && pageCount > 1 && !inMenu) {
+    drawPageDots(fb, 118, 7, pageIdx, pageCount, th);
+  } else if (inMenu) {
+    drawTextAA(fb, FONT_MICRO, 118, 4, "HOLD:EXIT", th.textMuted, ALIGN_CENTER);
+  }
 
   bool isLinked = (tm.devMode == DEV_ARM) ? tm.armLinked : (tm.devMode == DEV_ROVER2WD ? tm.r2wdLinked : tm.linked);
-  uint16_t lc = isLinked ? C_GREEN : (tm.devMode == DEV_ROVER ? C_RED : C_YELLOW);
-  canvas->fillCircle(146, 7, 3, lc);
-  canvas->setTextColor(lc);
-  canvas->setCursor(153, 3);
-  if (tm.devMode == DEV_ARM) canvas->print(tm.armLinked ? "ARM:OK" : "ARM:SIM");
-  else if (tm.devMode == DEV_ROVER2WD) canvas->print(tm.r2wdLinked ? "2WD:OK" : "2WD:SCN");
-  else canvas->print(tm.linked ? "ROV:OK" : "ROV:OFF");
-  canvas->setTextColor(tm.vbatPct < 20 ? C_RED : C_TEXT);
-  canvas->setCursor(194, 3); canvas->printf("%.1fV", tm.vbat);
+  uint16_t lc = isLinked ? th.ok : ((tm.devMode == DEV_ROVER) ? th.danger : th.warn);
+  drawSignalIcon(fb, 140, 4, isLinked, lc, th);
+  drawTextAA(fb, FONT_MICRO, 151, 4, isLinked ? "OK" : (tm.devMode == DEV_ROVER ? "OFF" : "SCN"), lc, ALIGN_LEFT);
+
+  uint16_t batCol = (tm.vbatPct < 20) ? th.danger : ((tm.vbatPct < 45) ? th.warn : th.ok);
+  drawBatteryIcon(fb, 178, 4, tm.vbatPct, batCol, th);
+  drawPrintfAA(fb, FONT_UI, 236, 3, (tm.vbatPct < 20) ? th.danger : th.textSub, ALIGN_RIGHT, "%.1fV", tm.vbat);
 }
 
 void DisplayUI::drawAttitude(const RemoteTelemetry &tm) {
-  drawHeader(tm, "ATTITUDE HUD");
+  const UiThemePalette &th = uiTheme(tm.uiTheme);
+  uint16_t *fb = canvas->getFramebuffer();
+  drawHeader(tm, "ATTITUDE", 0, 4);
+  if (!fb) return;
 
-  // Smooth decoupled Euler angles so pitch/roll never gimbal-lock or invert when yaw rotates
   static float sRoll = 0.0f, sPitch = 0.0f, sYaw = 0.0f;
   float targetRoll = constrain(tm.imuRollDeg, -65.0f, 65.0f);
   float targetPitch = constrain(tm.imuPitchDeg, -65.0f, 65.0f);
   float targetYaw = fmodf(tm.imuYawDeg + tm.inspectYaw + 3600.0f, 360.0f);
-
 
   sRoll += (targetRoll - sRoll) * 0.55f;
   sPitch += (targetPitch - sPitch) * 0.55f;
@@ -149,16 +154,9 @@ void DisplayUI::drawAttitude(const RemoteTelemetry &tm) {
   while (dYaw < -180.0f) dYaw += 360.0f;
   sYaw = fmodf(sYaw + dYaw * 0.55f + 360.0f, 360.0f);
 
-  float roll = sRoll;
-  float pitch = sPitch;
-  float yaw = sYaw;
-
-  // Viewer-frame quaternion: Q = Qx(roll) * Qy(pitch) * Qz(-yaw)
-  // First rotates car on ground plane to clockwise compass heading (-yaw around +Z),
-  // then tilts in screen viewer frame (+pitch = nose/top down, +roll = right side down)
-  float rRad = roll * DEG_TO_RAD * 0.5f;
-  float pRad = pitch * DEG_TO_RAD * 0.5f;
-  float zRad = -yaw * DEG_TO_RAD * 0.5f;
+  float rRad = sRoll * DEG_TO_RAD * 0.5f;
+  float pRad = sPitch * DEG_TO_RAD * 0.5f;
+  float zRad = -sYaw * DEG_TO_RAD * 0.5f;
   float cr = cosf(rRad), sr = sinf(rRad);
   float cp = cosf(pRad), sp = sinf(pRad);
   float cz = cosf(zRad), sz = sinf(zRad);
@@ -169,121 +167,106 @@ void DisplayUI::drawAttitude(const RemoteTelemetry &tm) {
   sRot.y = cr * sp * cz - sr * cp * sz;
   sRot.z = sr * sp * cz + cr * cp * sz;
 
-  // Render 3D Solid or PBR digital twin
-  if (tm.renderMode == 1) {
-    car.draw(canvas, 120, 76, 76.0f, sRot);
-  } else {
-    car.drawPBR(canvas, 120, 76, 360.0f - yaw, roll, pitch);
-  }
+  // Recessed dark CAD viewport frame so 3D shaded rover always pops
+  fillRoundRectAA(fb, 54, 20, 132, 120, 8, rgb565(8, 12, 18), rgb565(12, 17, 26));
+  drawRoundRectAA(fb, 54, 20, 132, 120, 8, th.border, 210);
 
-  // Tactical Compass Reticle & Cardinal Directions (N, E, S, W) around 3D Rover
-  const int cx = 120, cy = 76;
-  canvas->drawCircle(cx, cy, 62, 0x18E3);
-  canvas->drawCircle(cx, cy, 61, 0x10A2);
+  if (tm.renderMode == 1) car.draw(canvas, 120, 80, 70.0f, sRot);
+  else car.drawPBR(canvas, 120, 80, 360.0f - sYaw, sRoll, sPitch);
 
-  // Cardinal Directions:
-  // North (0 deg / Top)
-  canvas->drawFastVLine(cx, 13, 6, C_GREEN);
-  canvas->setTextColor(C_GREEN); canvas->setTextSize(1);
-  canvas->setCursor(cx - 3, 21); canvas->print("N");
-
-  // East (90 deg / Right)
-  canvas->drawFastHLine(cx + 56, cy, 6, C_CYAN);
-  canvas->setTextColor(C_CYAN);
-  canvas->setCursor(cx + 47, cy - 4); canvas->print("E");
-
-  // South (180 deg / Bottom)
-  canvas->drawFastVLine(cx, cy + 56, 6, C_MUTED);
-  canvas->setTextColor(C_MUTED);
-  canvas->setCursor(cx - 3, cy + 46); canvas->print("S");
-
-  // West (270 deg / Left)
-  canvas->drawFastHLine(cx - 62, cy, 6, C_CYAN);
-  canvas->setTextColor(C_CYAN);
-  canvas->setCursor(cx - 53, cy - 4); canvas->print("W");
-
-  // Sub-cardinal 30-degree tick marks
-  for (int a = 30; a < 360; a += 30) {
-    if (a == 90 || a == 180 || a == 270) continue;
+  // Avionics AA Compass Bezel
+  const float cx = 120.0f, cy = 80.0f;
+  drawCircleAA(fb, cx, cy, 56.0f, th.border, 210);
+  drawCircleAA(fb, cx, cy, 52.0f, th.gridDim, 140);
+  for (int a = 0; a < 360; a += 30) {
     float rad = a * DEG_TO_RAD;
     float sa = sinf(rad), ca = cosf(rad);
-    int x1 = cx + (int)(sa * 58.0f), y1 = cy - (int)(ca * 58.0f);
-    int x2 = cx + (int)(sa * 62.0f), y2 = cy - (int)(ca * 62.0f);
-    canvas->drawLine(x1, y1, x2, y2, 0x2945);
+    float rIn = (a % 90 == 0) ? 50.0f : 53.0f;
+    uint16_t tCol = (a == 0) ? th.ok : ((a % 90 == 0) ? th.accent : th.textMuted);
+    drawLineAA(fb, cx + sa * rIn, cy - ca * rIn, cx + sa * 56.5f, cy - ca * 56.5f, tCol, 220);
   }
+  drawTextAA(fb, FONT_MICRO, 120, 22, "N", th.ok, ALIGN_CENTER);
+  drawTextAA(fb, FONT_MICRO, 168, 76, "E", th.accent, ALIGN_CENTER);
+  drawTextAA(fb, FONT_MICRO, 120, 128, "S", th.textMuted, ALIGN_CENTER);
+  drawTextAA(fb, FONT_MICRO, 72, 76, "W", th.accent, ALIGN_CENTER);
 
-  // Live heading pointer bug on compass ring
-  float hRad = yaw * DEG_TO_RAD;
-  int hx = cx + (int)(sinf(hRad) * 60.0f);
-  int hy = cy - (int)(cosf(hRad) * 60.0f);
-  canvas->fillCircle(hx, hy, 3, C_GREEN);
+  float hRad = sYaw * DEG_TO_RAD;
+  float hx = cx + sinf(hRad) * 55.0f;
+  float hy = cy - cosf(hRad) * 55.0f;
+  fillCircleAA(fb, hx, hy, 3.2f, th.ok);
 
-  // Cardinal quadrant text
+  // Left Attitude Card
+  drawCard(fb, 4, 20, 48, 120, 5, th, false);
+  drawTextAA(fb, FONT_MICRO, 9, 25, "ROLL", th.textMuted, ALIGN_LEFT);
+  drawPrintfAA(fb, FONT_UI, 9, 34, th.text, ALIGN_LEFT, "%+.0f\x7F", sRoll);
+  drawTextAA(fb, FONT_MICRO, 9, 51, "PITCH", th.textMuted, ALIGN_LEFT);
+  drawPrintfAA(fb, FONT_UI, 9, 60, th.text, ALIGN_LEFT, "%+.0f\x7F", sPitch);
+  drawTextAA(fb, FONT_MICRO, 9, 77, "YAW", th.textMuted, ALIGN_LEFT);
+  drawPrintfAA(fb, FONT_UI, 9, 86, th.accent, ALIGN_LEFT, "%03.0f\x7F", sYaw);
+
   const char *card = "N";
-  if (yaw >= 22.5f && yaw < 67.5f) card = "NE";
-  else if (yaw >= 67.5f && yaw < 112.5f) card = "E";
-  else if (yaw >= 112.5f && yaw < 157.5f) card = "SE";
-  else if (yaw >= 157.5f && yaw < 202.5f) card = "S";
-  else if (yaw >= 202.5f && yaw < 247.5f) card = "SW";
-  else if (yaw >= 247.5f && yaw < 292.5f) card = "W";
-  else if (yaw >= 292.5f && yaw < 337.5f) card = "NW";
+  if (sYaw >= 22.5f && sYaw < 67.5f) card = "NE";
+  else if (sYaw >= 67.5f && sYaw < 112.5f) card = "E";
+  else if (sYaw >= 112.5f && sYaw < 157.5f) card = "SE";
+  else if (sYaw >= 157.5f && sYaw < 202.5f) card = "S";
+  else if (sYaw >= 202.5f && sYaw < 247.5f) card = "SW";
+  else if (sYaw >= 247.5f && sYaw < 292.5f) card = "W";
+  else if (sYaw >= 292.5f && sYaw < 337.5f) card = "NW";
+  drawPill(fb, 8, 108, 40, 22, th.cardSel, th.accent, card, FONT_BOLD, th.accent);
 
-  CarRenderer::drawGizmo(canvas, 206, 42, 16, sRot);
-  canvas->setTextSize(1); canvas->setTextColor(C_MUTED);
-  canvas->setCursor(4, 22);  canvas->printf("R %+5.1f", roll);
-  canvas->setCursor(4, 32);  canvas->printf("P %+5.1f", pitch);
-  canvas->setCursor(4, 42);  canvas->printf("Y %+5.1f", yaw);
-  canvas->setCursor(4, 54);  canvas->setTextColor(C_GREEN);
-  canvas->printf("%03.0f %s", yaw, card);
+  // Right Gizmo & Inertial Card
+  drawCard(fb, 188, 20, 48, 120, 5, th, false);
+  CarRenderer::drawGizmo(canvas, 212, 46, 14, sRot);
+  drawTextAA(fb, FONT_MICRO, 193, 75, "GYRO Z", th.textMuted, ALIGN_LEFT);
+  drawPrintfAA(fb, FONT_UI, 193, 85, th.text, ALIGN_LEFT, "%+.0f", tm.gyro[2]);
+  drawTextAA(fb, FONT_MICRO, 193, 103, "ACC", th.textMuted, ALIGN_LEFT);
+  float aMag = sqrtf(tm.acc[0]*tm.acc[0] + tm.acc[1]*tm.acc[1] + tm.acc[2]*tm.acc[2]);
+  drawPrintfAA(fb, FONT_UI, 193, 113, th.accent2, ALIGN_LEFT, "%.2fg", aMag);
 
-  canvas->setCursor(178, 92); canvas->setTextColor(C_MUTED);
-  canvas->printf("G %+4.0f", tm.gyro[2]);
-  canvas->setCursor(178, 102); canvas->printf("A %.2fg", sqrtf(tm.acc[0]*tm.acc[0] + tm.acc[1]*tm.acc[1] + tm.acc[2]*tm.acc[2]));
-
-  // Inspection hint / status
+  // Subtle status footer
   if (tm.roverMode == MODE_AUTO || tm.semiAuto) {
     const char *stWord = (tm.autoState < 12) ? AUTO_STATE_WORDS[tm.autoState] : "AUTO";
-    canvas->setTextColor(C_GREEN); canvas->setCursor(4, 144);
-    canvas->printf("AUTO: %s", stWord);
-    canvas->setTextColor(C_CYAN); canvas->setCursor(154, 144);
-    canvas->printf("[%s]", stWord);
+    drawPrintfAA(fb, FONT_MICRO, 120, 144, th.ok, ALIGN_CENTER, "AUTONOMOUS: %s  |  KNOB:ORBIT", stWord);
   } else if (fabsf(tm.inspectYaw) > 0.5f) {
-    canvas->setTextColor(C_CYAN); canvas->setCursor(34, 144);
-    canvas->printf("360 INSPECT: %03.0f (CLICK:0)", tm.inspectYaw);
+    drawPrintfAA(fb, FONT_MICRO, 120, 144, th.accent, ALIGN_CENTER, "INSPECT %03.0f\x7F  |  CLICK KNOB TO ZERO", tm.inspectYaw);
   } else {
-    canvas->setTextColor(C_MUTED); canvas->setCursor(46, 144);
-    canvas->print("KNOB: 360 ROTATE MODEL");
+    drawTextAA(fb, FONT_MICRO, 120, 144, "KNOB:ORBIT 360\x7F  |  SW:MAP  |  HOLD:MENU", th.textMuted, ALIGN_CENTER);
   }
 }
 
 void DisplayUI::drawMap(const RemoteTelemetry &tm) {
-  drawHeader(tm, "RADAR / MAP");
-  const int cx = 120, cy = 92;
+  const UiThemePalette &th = uiTheme(tm.uiTheme);
+  uint16_t *fb = canvas->getFramebuffer();
+  drawHeader(tm, "RADAR MAP", 1, 4);
+  if (!fb) return;
+
+  const int vx = 4, vy = 20, vw = 152, vh = 122;
+  drawCard(fb, vx, vy, vw, vh, 6, th, false);
+  const float cx = (float)(vx + vw / 2), cy = (float)(vy + vh / 2 + 6);
   const float cmPerPx = 2.0f;
 
-  // Concentric radar range rings (20cm, 40cm, 60cm)
-  for (int r = 20; r <= 60; r += 20) canvas->drawCircle(cx, cy, r, 0x10A2);
-  canvas->drawFastHLine(0, cy, CW, 0x0841); canvas->drawFastVLine(cx, 15, CH - 15, 0x0841);
+  drawCircleAA(fb, cx, cy, 20.0f, th.gridDim, 200);
+  drawCircleAA(fb, cx, cy, 40.0f, th.grid, 200);
+  drawCircleAA(fb, cx, cy, 56.0f, th.border, 190);
+  drawHLine(fb, vx + 4, (int)cy, vw - 8, th.gridDim, 160);
+  drawVLine(fb, (int)cx, vy + 4, vh - 8, th.gridDim, 160);
 
-  // 1. Update Breadcrumb Path Trail
-  float dTrailSq = (tm.posCm[0] - lastTrailCmX) * (tm.posCm[0] - lastTrailCmX) + (tm.posCm[1] - lastTrailCmY) * (tm.posCm[1] - lastTrailCmY);
-  if (dTrailSq >= 16.0f || pathTrailN == 0) { // 4cm movement step
+  float dTrailSq = (tm.posCm[0] - lastTrailCmX) * (tm.posCm[0] - lastTrailCmX) +
+                   (tm.posCm[1] - lastTrailCmY) * (tm.posCm[1] - lastTrailCmY);
+  if (dTrailSq >= 16.0f || pathTrailN == 0) {
     lastTrailCmX = tm.posCm[0]; lastTrailCmY = tm.posCm[1];
     pathTrail[pathTrailHead] = {tm.posCm[0], tm.posCm[1]};
     pathTrailHead = (pathTrailHead + 1) % 48;
     if (pathTrailN < 48) pathTrailN++;
   }
 
-  // 2. Update Persisted Obstacle Dot Cloud (with spatial deduplication & age decay)
   float yaw = tm.imuYawDeg * DEG_TO_RAD;
-  if (tm.hasTelem && (tm.calFlags & CAL_MAG_OK)) {
-    yaw = (float)tm.roverHeading * DEG_TO_RAD;
-  }
+  if (tm.hasTelem && (tm.calFlags & CAL_MAG_OK)) yaw = (float)tm.roverHeading * DEG_TO_RAD;
 
   struct RayHit { uint16_t mm; float relAng; uint8_t type; float sx; float sy; } rays[3] = {
     {tm.ultraMm, 0.0f, 0, 11.0f, 0.0f},
-    {tm.tofMm[0], 0.5760f, 1, 8.39f, 5.45f},   // +33 deg, 10 cm from centre
-    {tm.tofMm[1], -0.5760f, 2, 8.39f, -5.45f}  // -33 deg, 10 cm from centre
+    {tm.tofMm[0], 0.5760f, 1, 8.39f, 5.45f},
+    {tm.tofMm[1], -0.5760f, 2, 8.39f, -5.45f}
   };
 
   for (int i = 0; i < 3; i++) {
@@ -294,17 +277,12 @@ void DisplayUI::drawMap(const RemoteTelemetry &tm) {
       float oy = rays[i].sx * sinf(yaw) + rays[i].sy * cosf(yaw);
       float wx = tm.posCm[0] + ox + distCm * cosf(hitAng);
       float wy = tm.posCm[1] + oy + distCm * sinf(hitAng);
-
-      // Check for existing nearby hit to deduplicate (6cm clustering)
       bool found = false;
       for (int d = 0; d < (int)sensorDotCount; d++) {
         float dx = sensorDots[d].x - wx, dy = sensorDots[d].y - wy;
         if (dx * dx + dy * dy < 36.0f) {
-          sensorDots[d].x = wx;
-          sensorDots[d].y = wy;
-          sensorDots[d].age = 0;
-          found = true;
-          break;
+          sensorDots[d].x = wx; sensorDots[d].y = wy; sensorDots[d].age = 0;
+          found = true; break;
         }
       }
       if (!found) {
@@ -314,373 +292,270 @@ void DisplayUI::drawMap(const RemoteTelemetry &tm) {
       }
     }
   }
-  for (int i = 0; i < (int)sensorDotCount; i++) {
-    if (sensorDots[i].age < 250) sensorDots[i].age++;
-  }
+  for (int i = 0; i < (int)sensorDotCount; i++) if (sensorDots[i].age < 250) sensorDots[i].age++;
 
-  // 3. Render Connected Breadcrumb Path Trajectory (Gradient Cyan to Green)
   for (int i = 0; i < (int)pathTrailN - 1; i++) {
     int idx1 = (pathTrailHead - 1 - i + 48) % 48;
     int idx2 = (pathTrailHead - 2 - i + 48) % 48;
-    int px1 = cx - (int)((pathTrail[idx1].y - tm.posCm[1]) / cmPerPx);
-    int py1 = cy - (int)((pathTrail[idx1].x - tm.posCm[0]) / cmPerPx);
-    int px2 = cx - (int)((pathTrail[idx2].y - tm.posCm[1]) / cmPerPx);
-    int py2 = cy - (int)((pathTrail[idx2].x - tm.posCm[0]) / cmPerPx);
-    if (px1 > 0 && px1 < CW && py1 > 15 && py1 < CH && px2 > 0 && px2 < CW && py2 > 15 && py2 < CH) {
-      uint16_t col = (i < 10) ? C_GREEN : (i < 24 ? C_CYAN : 0x028A);
-      canvas->drawLine(px1, py1, px2, py2, col);
-      canvas->drawPixel(px1, py1, (i < 8) ? C_GREEN : C_CYAN);
-    }
+    float px1 = cx - (pathTrail[idx1].y - tm.posCm[1]) / cmPerPx;
+    float py1 = cy - (pathTrail[idx1].x - tm.posCm[0]) / cmPerPx;
+    float px2 = cx - (pathTrail[idx2].y - tm.posCm[1]) / cmPerPx;
+    float py2 = cy - (pathTrail[idx2].x - tm.posCm[0]) / cmPerPx;
+    drawLineAAClip(fb, px1, py1, px2, py2, vx + 2, vy + 2, vx + vw - 3, vy + vh - 3,
+                   (i < 10) ? th.ok : th.accent, (uint8_t)constrain(240 - i * 4, 60, 240));
   }
 
-  // 4. Render Rover Triangular Heading Glyph
-  float fx = sinf(yaw), fy = -cosf(yaw); // screen forward vector (0=N/Up, 90=E/Right)
-  float lx = -fy, ly = fx;              // screen right vector (perp)
-  canvas->fillTriangle(cx + (int)(fx * 9), cy + (int)(fy * 9),
-                       cx + (int)(-fx * 6 + lx * 6), cy + (int)(-fy * 6 + ly * 6),
-                       cx + (int)(-fx * 6 - lx * 6), cy + (int)(-fy * 6 - ly * 6), C_GREEN);
-
-  // 5. Render Live Sensor Raycasts & Obstacle Hit Points
+  float fx = sinf(yaw), fy = -cosf(yaw);
+  float lx = -fy, ly = fx;
   uint8_t obsCount = 0;
   for (int i = 0; i < 3; i++) {
     if (!rays[i].mm || rays[i].mm > 1800) continue;
-    float d = rays[i].mm / 10.0f / cmPerPx + 8;
+    float d = rays[i].mm / 10.0f / cmPerPx + 8.0f;
     float c = cosf(rays[i].relAng), s = sinf(rays[i].relAng);
     float dx = fx * c + lx * s, dy = fy * c + ly * s;
-    int ox = cx + (int)(dx * d), oy = cy + (int)(dy * d);
-    canvas->drawLine(cx + (int)(dx * 9), cy + (int)(dy * 9), ox, oy, 0x4000);
-    canvas->fillCircle(ox, oy, 3, i == 0 ? C_RED : (i == 1 ? C_YELLOW : C_ORANGE));
+    float ox = cx + dx * d, oy = cy + dy * d;
+    uint16_t rc = thermalRange565(rays[i].mm, th);
+    drawLineAAClip(fb, cx + dx * 8.0f, cy + dy * 8.0f, ox, oy, vx + 2, vy + 2, vx + vw - 3, vy + vh - 3, rc, 180);
+    if (ox > vx + 3 && ox < vx + vw - 3 && oy > vy + 3 && oy < vy + vh - 3) {
+      fillCircleAA(fb, ox, oy, 2.8f, rc);
+    }
     obsCount++;
   }
 
-  // 6. Footer Status
-  canvas->setTextSize(1); canvas->setTextColor(C_MUTED);
-  canvas->setCursor(4, 144);
-  canvas->printf("X:%+.0f Y:%+.0f cm  OBS:%d  TRL:%d", tm.posCm[0], tm.posCm[1], obsCount, pathTrailN);
+  fillTriangleClip(fb, cx + fx * 9.0f, cy + fy * 9.0f,
+                   cx - fx * 5.0f + lx * 5.0f, cy - fy * 5.0f + ly * 5.0f,
+                   cx - fx * 5.0f - lx * 5.0f, cy - fy * 5.0f - ly * 5.0f,
+                   vx + 2, vy + 2, vx + vw - 3, vy + vh - 3, th.ok);
+
+  // Right summary card
+  drawCard(fb, 160, 20, 76, 122, 6, th, false);
+  drawPill(fb, 164, 24, 68, 17, th.cardSel, th.accent, MODE_NAMES_REMOTE[tm.roverMode % MODE_COUNT], FONT_MICRO, th.text);
+  drawTextAA(fb, FONT_MICRO, 166, 47, "POSE CM", th.textMuted, ALIGN_LEFT);
+  drawPrintfAA(fb, FONT_UI, 166, 57, th.text, ALIGN_LEFT, "X %+.0f", tm.posCm[0]);
+  drawPrintfAA(fb, FONT_UI, 166, 70, th.text, ALIGN_LEFT, "Y %+.0f", tm.posCm[1]);
+  drawTextAA(fb, FONT_MICRO, 166, 89, "US / HITS", th.textMuted, ALIGN_LEFT);
+  drawPrintfAA(fb, FONT_UI, 166, 99, thermalRange565(tm.ultraMm ? tm.ultraMm : 2000, th), ALIGN_LEFT, "%4dmm", tm.ultraMm);
+  drawPrintfAA(fb, FONT_MICRO, 166, 117, th.accent, ALIGN_LEFT, "OBS:%u  TR:%u", obsCount, pathTrailN);
+
+  drawTextAA(fb, FONT_MICRO, 120, 144, "20/40/60CM RINGS  |  SW:SENSORS", th.textMuted, ALIGN_CENTER);
 }
 
 void DisplayUI::drawSensors(const RemoteTelemetry &tm) {
-  drawHeader(tm, "SENSORS");
-  canvas->setTextSize(1);
-  const char *names[3] = {"US ", "TOF L", "TOF R"};
+  const UiThemePalette &th = uiTheme(tm.uiTheme);
+  uint16_t *fb = canvas->getFramebuffer();
+  drawHeader(tm, "SENSORS", 2, 4);
+  if (!fb) return;
+
+  drawCard(fb, 4, 20, 232, 48, 5, th, false);
+  const char *names[3] = {"ULTRA", "TOF L", "TOF R"};
   uint16_t vals[3] = {tm.ultraMm, tm.tofMm[0], tm.tofMm[1]};
   for (int i = 0; i < 3; i++) {
-    int y = 20 + i * 14;
-    canvas->setTextColor(C_MUTED); canvas->setCursor(4, y + 2); canvas->print(names[i]);
-    uint16_t col = vals[i] && vals[i] < 250 ? C_RED : vals[i] && vals[i] < 600 ? C_ORANGE : C_GREEN;
-    bar(44, y, 130, 10, vals[i] ? min((int)vals[i], 2000) : 0, 2000, col);
-    canvas->setTextColor(C_TEXT); canvas->setCursor(180, y + 2);
-    if (vals[i]) canvas->printf("%4dmm", vals[i]); else canvas->print("  ---");
+    int y = 24 + i * 14;
+    drawTextAA(fb, FONT_MICRO, 10, y + 1, names[i], th.textMuted, ALIGN_LEFT);
+    uint16_t col = vals[i] ? thermalRange565(vals[i], th) : th.textMuted;
+    float frac = vals[i] ? constrain((float)vals[i] / 2000.0f, 0.0f, 1.0f) : 0.0f;
+    drawCapsuleBar(fb, 48, y + 2, 134, 6, frac, th.gridDim, col);
+    if (vals[i]) drawPrintfAA(fb, FONT_UI, 230, y - 1, th.text, ALIGN_RIGHT, "%4dmm", vals[i]);
+    else drawTextAA(fb, FONT_UI, 230, y - 1, "---", th.textMuted, ALIGN_RIGHT);
   }
+
+  // 4 Wheels mini strip
   const char *wn[4] = {"FL", "FR", "RL", "RR"};
   for (int i = 0; i < 4; i++) {
-    int x = 4 + i * 58;
-    canvas->setTextColor(C_MUTED); canvas->setCursor(x, 66); canvas->print(wn[i]);
-    canvas->setTextColor(C_CYAN); canvas->setCursor(x + 14, 66); canvas->printf("%4d", tm.wheelMmS[i]);
+    int x = 4 + i * 59;
+    drawCard(fb, x, 71, 55, 25, 4, th, false);
+    drawTextAA(fb, FONT_MICRO, x + 5, 75, wn[i], th.textMuted, ALIGN_LEFT);
+    drawPrintfAA(fb, FONT_UI, x + 50, 81, th.accent, ALIGN_RIGHT, "%d", tm.wheelMmS[i]);
   }
-  canvas->setTextColor(C_MUTED);
-  canvas->setCursor(4, 82);  canvas->printf("GYR %+6.1f %+6.1f %+6.1f dps", tm.gyro[0], tm.gyro[1], tm.gyro[2]);
-  canvas->setCursor(4, 94);  canvas->printf("ACC %+5.2f %+5.2f %+5.2f g", tm.acc[0], tm.acc[1], tm.acc[2]);
-  canvas->setCursor(4, 112); canvas->setTextColor(C_TEXT); canvas->print("CAL");
+
+  // IMU & Calibration Footer Card
+  drawCard(fb, 4, 99, 232, 42, 5, th, false);
+  drawPrintfAA(fb, FONT_MICRO, 10, 104, th.textSub, ALIGN_LEFT, "GYR %+.0f %+.0f %+.0f dps", tm.gyro[0], tm.gyro[1], tm.gyro[2]);
+  drawPrintfAA(fb, FONT_MICRO, 230, 104, th.accent2, ALIGN_RIGHT, "MAG %3d%%", tm.magCoverage);
   const char *cn[4] = {"GYRO", "MAG", "LEVEL", "STILL"};
   for (int i = 0; i < 4; i++) {
-    bool ok = tm.calFlags & (1 << i);
-    int x = 30 + i * 52;
-    canvas->fillRoundRect(x, 108, 48, 14, 3, ok ? 0x0320 : C_CARD);
-    canvas->setTextColor(ok ? C_GREEN : C_MUTED); canvas->setCursor(x + 5, 112); canvas->print(cn[i]);
+    bool ok = (tm.calFlags & (1 << i)) != 0;
+    int x = 10 + i * 56;
+    drawPill(fb, x, 118, 52, 17, ok ? lerp565(th.ok, th.bg, 190) : th.cardBot,
+             ok ? th.ok : th.border, cn[i], FONT_MICRO, ok ? th.ok : th.textMuted);
   }
-  canvas->setTextColor(C_MUTED); canvas->setCursor(4, 128);
-  canvas->printf("MAG COVERAGE %3d%%", tm.magCoverage);
-  bar(110, 126, 120, 10, tm.magCoverage, 100, tm.magCoverage > 70 ? C_GREEN : C_YELLOW);
+  drawTextAA(fb, FONT_MICRO, 120, 144, "Mecanum Telemetry  |  SW:DRIVE", th.textMuted, ALIGN_CENTER);
 }
 
 void DisplayUI::drawDrive(const RemoteTelemetry &tm) {
-  drawHeader(tm, "IMU AIR DRIVE");
-  const int cx = 68, cy = 82;
+  const UiThemePalette &th = uiTheme(tm.uiTheme);
+  uint16_t *fb = canvas->getFramebuffer();
+  drawHeader(tm, "AIR DRIVE", 3, 4);
+  if (!fb) return;
 
-  // Outer bezel & deadband horizon ring
-  canvas->drawCircle(cx, cy, 44, C_BORDER);
-  canvas->drawCircle(cx, cy, 43, 0x18C3);
-  canvas->drawCircle(cx, cy, 8, 0x10A2); // Deadband zone (3.5 deg)
-  canvas->drawFastHLine(cx - 5, cy, 11, C_BORDER);
-  canvas->drawFastVLine(cx, cy - 5, 11, C_BORDER);
+  drawCard(fb, 4, 20, 108, 122, 6, th, false);
+  const int cx = 58, cy = 81;
+  drawCircleAA(fb, (float)cx, (float)cy, 41.0f, th.border, 220);
+  drawCircleAA(fb, (float)cx, (float)cy, 40.0f, th.grid, 160);
+  drawCircleAA(fb, (float)cx, (float)cy, 9.0f, th.grid, 200);
+  drawHLine(fb, cx - 6, cy, 13, th.border, 200);
+  drawVLine(fb, cx, cy - 6, 13, th.border, 200);
 
-  // Effective tilt angles according to user airAxis configuration
-  float effP = tm.ctrlPitchDeg;
-  float effR = -tm.ctrlRollDeg;
+  float effP = tm.ctrlPitchDeg, effR = -tm.ctrlRollDeg;
   if (tm.airAxis == 1) { effP = tm.ctrlRollDeg; effR = -tm.ctrlPitchDeg; }
   else if (tm.airAxis == 2) { effP = -tm.ctrlPitchDeg; effR = -tm.ctrlRollDeg; }
   else if (tm.airAxis == 3) { effP = tm.ctrlPitchDeg; effR = tm.ctrlRollDeg; }
   else if (tm.airAxis == 4) { effP = -tm.ctrlPitchDeg; effR = tm.ctrlRollDeg; }
   else if (tm.airAxis == 5) { effP = -tm.ctrlRollDeg; effR = tm.ctrlPitchDeg; }
 
-  // Artificial horizon tilt bar
   float pClamped = constrain(effP, -25.0f, 25.0f);
   float rClamped = constrain(effR, -35.0f, 35.0f);
-  int hy = cy - (int)(pClamped * 1.4f);
+  int hy = cy - (int)(pClamped * 1.3f);
   float rRad = rClamped * DEG_TO_RAD;
-  int hdx = (int)(cosf(rRad) * 26.0f);
-  int hdy = (int)(sinf(rRad) * 26.0f);
-  canvas->drawLine(cx - hdx, hy + hdy, cx + hdx, hy - hdy, 0x2145);
+  int hdx = (int)(cosf(rRad) * 24.0f), hdy = (int)(sinf(rRad) * 24.0f);
+  drawLineAAClip(fb, (float)(cx - hdx), (float)(hy + hdy), (float)(cx + hdx), (float)(hy - hdy), 6, 22, 110, 140, th.accent, 140);
 
-  // Live tilt vector bubble
-  int bx = cx + (int)constrain(effR * 1.5f, -38.0f, 38.0f);
-  int by = cy - (int)constrain(effP * 1.5f, -38.0f, 38.0f);
-  canvas->drawLine(cx, cy, bx, by, 0x2987);
-
+  int bx = cx + (int)constrain(effR * 1.4f, -35.0f, 35.0f);
+  int by = cy - (int)constrain(effP * 1.4f, -35.0f, 35.0f);
   bool inDeadband = (fabsf(effP) <= 3.5f && fabsf(effR) <= 3.5f);
-  uint16_t bubbleCol = (tm.isBrake || tm.isEStop) ? C_RED : tm.deadmanEngaged ? (inDeadband ? C_GREEN : C_CYAN) : C_ORANGE;
-  canvas->fillCircle(bx, by, 6, bubbleCol);
-  canvas->drawCircle(bx, by, 7, C_TEXT);
+  uint16_t bubbleCol = (tm.isBrake || tm.isEStop) ? th.danger : (tm.deadmanEngaged ? (inDeadband ? th.ok : th.accent) : th.warn);
+  drawLineAA(fb, (float)cx, (float)cy, (float)bx, (float)by, th.borderHi, 200);
+  fillCircleAA(fb, (float)bx, (float)by, 6.0f, bubbleCol);
+  drawCircleAA(fb, (float)bx, (float)by, 6.5f, th.text, 220);
 
-  // Right Side Telemetry & Controls
-  canvas->setTextSize(1);
-  canvas->setTextColor(C_YELLOW);
-  canvas->setCursor(128, 20);
-  canvas->printf("MODE: %s", MODE_NAMES_REMOTE[tm.roverMode % MODE_COUNT]);
+  drawCard(fb, 116, 20, 120, 122, 6, th, false);
+  drawPill(fb, 120, 24, 112, 18, th.cardSel, th.accent, MODE_NAMES_REMOTE[tm.roverMode % MODE_COUNT], FONT_UI, th.text);
+  drawPrintfAA(fb, FONT_MICRO, 122, 47, th.textSub, ALIGN_LEFT, "PIT %+5.1f\x7F", effP);
+  drawPrintfAA(fb, FONT_MICRO, 232, 47, th.textSub, ALIGN_RIGHT, "ROL %+5.1f\x7F", effR);
 
-  canvas->setTextColor(C_TEXT);
-  canvas->setCursor(128, 32);
-  canvas->printf("PITCH: %+5.1f", effP);
-  canvas->setCursor(128, 43);
-  canvas->printf("ROLL:  %+5.1f", effR);
-
-
-  // Throttle bar (measured motion strictly from encoders & IMU, never commanded joystick)
   float measuredFwd = (tm.wheelMmS[0] + tm.wheelMmS[1] + tm.wheelMmS[2] + tm.wheelMmS[3]) / 4.0f;
   bool isStationary = !tm.hasTelem || ((tm.calFlags & CAL_STILL) != 0) || (fabsf(measuredFwd) < 2.0f && fabsf(tm.gyro[2]) < 2.0f);
   int dispY = (isStationary || !tm.hasTelem) ? 0 : constrain((int)(measuredFwd * 100.0f / 500.0f), -100, 100);
-
-  canvas->setTextColor(C_MUTED);
-  canvas->setCursor(128, 56);
-  canvas->print("THROTTLE");
-  canvas->setTextColor(C_CYAN);
-  canvas->setCursor(188, 56);
-  canvas->printf("%+4d%%", dispY);
-  canvas->drawRect(128, 66, 104, 7, C_BORDER);
-  int tLen = constrain(abs(dispY) * 50 / 100, 0, 50);
-  if (dispY > 0) canvas->fillRect(180, 68, tLen, 3, C_GREEN);
-  else if (dispY < 0) canvas->fillRect(180 - tLen, 68, tLen, 3, C_CYAN);
-
-  // Steering bar (measured strictly from IMU gyro rotation, never commanded joystick)
   int steerVal = (isStationary || !tm.hasTelem || fabsf(tm.gyro[2]) <= 2.0f) ? 0 : constrain((int)(tm.gyro[2] * 100.0f / 180.0f), -100, 100);
-  canvas->setTextColor(C_MUTED);
-  canvas->setCursor(128, 77);
-  canvas->print("STEERING");
-  canvas->setTextColor(C_CYAN);
-  canvas->setCursor(188, 77);
-  canvas->printf("%+4d%%", steerVal);
-  canvas->drawRect(128, 87, 104, 7, C_BORDER);
-  int sLen = constrain(abs(steerVal) * 50 / 100, 0, 50);
-  if (steerVal > 0) canvas->fillRect(180, 89, sLen, 3, C_GREEN);
-  else if (steerVal < 0) canvas->fillRect(180 - sLen, 89, sLen, 3, C_CYAN);
 
-  // Status Badge on Right
+  drawTextAA(fb, FONT_MICRO, 122, 62, "THROTTLE", th.textMuted, ALIGN_LEFT);
+  drawPrintfAA(fb, FONT_MICRO, 232, 62, th.accent, ALIGN_RIGHT, "%+d%%", dispY);
+  drawBipolarBar(fb, 122, 73, 110, 6, dispY / 100.0f, th.gridDim, th.ok, th.accent, th.textMuted);
+
+  drawTextAA(fb, FONT_MICRO, 122, 85, "STEERING", th.textMuted, ALIGN_LEFT);
+  drawPrintfAA(fb, FONT_MICRO, 232, 85, th.accent, ALIGN_RIGHT, "%+d%%", steerVal);
+  drawBipolarBar(fb, 122, 96, 110, 6, steerVal / 100.0f, th.gridDim, th.ok, th.accent, th.textMuted);
+
   if (tm.isBrake || tm.isEStop) {
-    canvas->fillRoundRect(128, 100, 104, 18, 3, 0x4800);
-    canvas->drawRoundRect(128, 100, 104, 18, 3, C_RED);
-    canvas->setTextColor(C_RED); canvas->setCursor(136, 105);
-    canvas->print("ACTIVE BRAKE");
+    drawPill(fb, 120, 112, 112, 22, lerp565(th.danger, th.bg, 180), th.danger, "ACTIVE BRAKE", FONT_UI, th.danger, th.danger);
   } else if (tm.deadmanEngaged) {
-    canvas->fillRoundRect(128, 100, 104, 18, 3, 0x0280);
-    canvas->drawRoundRect(128, 100, 104, 18, 3, C_GREEN);
-    canvas->setTextColor(C_GREEN); canvas->setCursor(131, 105);
-    canvas->print("ENGAGED - DRV");
+    drawPill(fb, 120, 112, 112, 22, lerp565(th.ok, th.bg, 180), th.ok, "ENGAGED DRV", FONT_UI, th.ok, th.ok);
   } else {
-    canvas->fillRoundRect(128, 100, 104, 18, 3, 0x2940);
-    canvas->drawRoundRect(128, 100, 104, 18, 3, C_ORANGE);
-    canvas->setTextColor(C_YELLOW); canvas->setCursor(133, 105);
-    canvas->print("STANDBY CLUTCH");
+    drawPill(fb, 120, 112, 112, 22, lerp565(th.warn, th.bg, 190), th.warn, "HOLD IO8 CLUTCH", FONT_MICRO, th.warn, th.warn);
   }
-
-  // Full-Width Push-to-Gyrate Status Banner
-  if (tm.isBrake || tm.isEStop) {
-    canvas->fillRoundRect(6, 122, 228, 18, 3, 0x4800);
-    canvas->drawRoundRect(6, 122, 228, 18, 3, C_RED);
-    canvas->setTextColor(C_RED);
-    canvas->setCursor(57, 127);
-    canvas->print("ACTIVE BRAKE APPLIED");
-  } else if (tm.deadmanEngaged) {
-    canvas->fillRoundRect(6, 122, 228, 18, 3, 0x0320);
-    canvas->drawRoundRect(6, 122, 228, 18, 3, C_GREEN);
-    canvas->setTextColor(C_GREEN);
-    canvas->setCursor(69, 127);
-    canvas->print("ENGAGED - DRIVING");
-  } else {
-    canvas->fillRoundRect(6, 122, 228, 18, 3, 0x2940);
-    canvas->drawRoundRect(6, 122, 228, 18, 3, C_ORANGE);
-    canvas->setTextColor(C_YELLOW);
-    canvas->setCursor(48, 127);
-    canvas->print("HOLD [BOOST/IO8] TO DRIVE");
-  }
-
-  // Navigation hint
-  canvas->setTextColor(C_MUTED);
-  canvas->setCursor(4, 144);
-  canvas->print("IO7:BRAKE | IO8:PUSH-TO-GYRATE | JOY:MODE");
+  drawTextAA(fb, FONT_MICRO, 120, 144, "IO7:BRAKE  |  IO8:CLUTCH  |  JOY:MODE", th.textMuted, ALIGN_CENTER);
 }
 
 void DisplayUI::drawArm3D(const RemoteTelemetry &tm) {
-  drawHeader(tm, "ARM 3D TWIN");
+  const UiThemePalette &th = uiTheme(tm.uiTheme);
+  uint16_t *fb = canvas->getFramebuffer();
+  drawHeader(tm, "ARM 3D", 0, 3);
+  if (!fb) return;
 
-  // Center articulated 3D CAD mesh projection on canvas (116, 134) at 0.40 scale
-  armRenderer.draw(canvas, 116, 134, 0.40f,
-                   tm.armCamYaw, tm.armCamPitch,
+  fillRoundRectAA(fb, 4, 20, 232, 121, 6, rgb565(8, 12, 18), rgb565(13, 19, 28));
+  drawRoundRectAA(fb, 4, 20, 232, 121, 6, th.border, 210);
+  armRenderer.draw(canvas, 116, 132, 0.39f, tm.armCamYaw, tm.armCamPitch,
                    tm.armJointsDeg, tm.armGripStalled, tm.isEStop);
 
-  // State pill indicator (top right)
   const char *stName = "HOLDING";
-  uint16_t stCol = C_GREEN;
-  if (tm.isEStop) { stName = "E-STOP"; stCol = C_RED; }
-  else if (tm.armGripStalled) { stName = "STALL"; stCol = C_ORANGE; }
-  else if (tm.armState == 1) { stName = "MOVING"; stCol = C_CYAN; }
+  uint16_t stCol = th.ok;
+  if (tm.isEStop) { stName = "E-STOP"; stCol = th.danger; }
+  else if (tm.armGripStalled) { stName = "STALL"; stCol = th.warn; }
+  else if (tm.armState == 1) { stName = "MOVING"; stCol = th.accent; }
 
-  canvas->fillRoundRect(165, 17, 72, 12, 3, 0x1082);
-  canvas->drawRoundRect(165, 17, 72, 12, 3, stCol);
-  canvas->setTextColor(stCol);
-  canvas->setTextSize(1);
-  canvas->setCursor(171, 19);
-  canvas->print(stName);
-
-  // Live TCP coordinates readout
-  canvas->setTextColor(C_CYAN);
-  canvas->setCursor(4, 18);
-  canvas->printf("TCP X:%+.0f Y:%+.0f Z:%+.0f", tm.armTcpMm[0], tm.armTcpMm[1], tm.armTcpMm[2]);
-
-  // Mode & Grip percentage
-  canvas->setCursor(4, 29);
-  const char *cModes[4] = {"JOINT JOG", "CARTESIAN", "AIR TILT", "PRESET"};
+  drawPill(fb, 158, 24, 72, 17, th.cardSel, stCol, stName, FONT_MICRO, stCol, stCol);
+  drawPrintfAA(fb, FONT_UI, 10, 25, th.accent, ALIGN_LEFT, "TCP %+.0f,%+.0f,%+.0f",
+               tm.armTcpMm[0], tm.armTcpMm[1], tm.armTcpMm[2]);
+  int clawPct = (int)(tm.armJointsDeg[5] * 100.0f / 80.0f);
   if (tm.armCtrlMode == ARM_CTRL_JOINT) {
-    canvas->setTextColor(C_GREEN);
-    canvas->printf("JOG: [%s] %+5.1f\xF7  CLAW: %d%%", ARM_JOINT_NAMES[tm.armActiveJoint % 6], tm.armJointsDeg[tm.armActiveJoint % 6], (int)(tm.armJointsDeg[5] * 100.0f / 80.0f));
+    drawPrintfAA(fb, FONT_MICRO, 10, 41, th.ok, ALIGN_LEFT, "JOG %s %+.1f\x7F  CLAW %d%%",
+                 ARM_JOINT_NAMES[tm.armActiveJoint % 6], tm.armJointsDeg[tm.armActiveJoint % 6], clawPct);
   } else {
-    canvas->setTextColor(C_TEXT);
-    canvas->printf("CTRL: %s  CLAW: %d%%", cModes[tm.armCtrlMode % 4], (int)(tm.armJointsDeg[5] * 100.0f / 80.0f));
+    drawPrintfAA(fb, FONT_MICRO, 10, 41, th.textSub, ALIGN_LEFT, "%s  CLAW %d%%",
+                 ARM_CTRL_NAMES[tm.armCtrlMode % 4], clawPct);
   }
-
-  // Bottom navigation hint
-  canvas->setTextColor(C_MUTED);
-  canvas->setCursor(4, 144);
-  if (tm.armCtrlMode == ARM_CTRL_JOINT) {
-    canvas->print("JOY L/R:SEL | JOY U/D:JOG | KNOB:NUDGE | IO8:CLAW");
-  } else {
-    canvas->print("KNOB:JOG | IO7+KNOB:ORBIT | JOY:MOVE | IO8:CLAW");
-  }
+  drawTextAA(fb, FONT_MICRO, 120, 144, "JOY L/R:JOINT  |  KNOB:NUDGE  |  IO8:CLAW", th.textMuted, ALIGN_CENTER);
 }
 
 void DisplayUI::drawArmJoints(const RemoteTelemetry &tm) {
-  drawHeader(tm, "ARM JOINTS & PWM");
+  const UiThemePalette &th = uiTheme(tm.uiTheme);
+  uint16_t *fb = canvas->getFramebuffer();
+  drawHeader(tm, "ARM JOINTS", 1, 3);
+  if (!fb) return;
 
-  const char *jNames[6] = {"J1 BaseYaw", "J2 ShldPit", "J3 ElbwPit", "J4 WrstPit", "J5 WrstRol", "J6 ClawSG90"};
-  const uint16_t jCols[6] = {C_CYAN, C_GREEN, C_GREEN, C_YELLOW, C_YELLOW, C_ORANGE};
-
+  const char *jNames[6] = {"J1 Base", "J2 Shld", "J3 Elbw", "J4 WrPit", "J5 WrRol", "J6 Claw"};
   for (int i = 0; i < 6; i++) {
-    int y = 17 + i * 19;
+    int y = 19 + i * 20;
     bool sel = (tm.armActiveJoint == i);
-    if (sel) {
-      canvas->fillRoundRect(2, y - 1, CW - 4, 18, 3, 0x18E3);
-      canvas->drawRoundRect(2, y - 1, CW - 4, 18, 3, C_GREEN);
-    }
-
-    canvas->setTextColor(sel ? C_GREEN : jCols[i]);
-    canvas->setTextSize(1);
-    canvas->setCursor(6, y + 3);
-    canvas->print(jNames[i]);
-
-    // Current angle
-    canvas->setTextColor(C_TEXT);
-    canvas->setCursor(84, y + 3);
-    canvas->printf("%+5.1f\xF7", tm.armJointsDeg[i]); // degree symbol
-
-    // PWM Pulse
-    canvas->setTextColor(C_CYAN);
-    canvas->setCursor(136, y + 3);
-    canvas->printf("%4d\xE6s", tm.armPwmUs[i]); // microsecond
-
-    // Bar meter
-    int barVal = (int)lroundf((tm.armJointsDeg[i] + 90.0f) * 44.0f / 180.0f);
-    if (i == 5) barVal = (int)lroundf(tm.armJointsDeg[5] * 44.0f / 80.0f);
-    bar(190, y + 2, 44, 10, barVal, 44, jCols[i]);
+    uint16_t jCol = (i == 5) ? th.warn : ((i < 3) ? th.accent : th.ok);
+    drawCard(fb, 4, y, 232, 18, 4, th, sel, sel ? jCol : 0);
+    drawTextAA(fb, FONT_UI, 12, y + 3, jNames[i], sel ? jCol : th.textSub, ALIGN_LEFT);
+    drawPrintfAA(fb, FONT_UI, 92, y + 3, th.text, ALIGN_LEFT, "%+5.1f\x7F", tm.armJointsDeg[i]);
+    drawPrintfAA(fb, FONT_MICRO, 174, y + 4, th.accent, ALIGN_RIGHT, "%4dus", tm.armPwmUs[i]);
+    float frac = (i == 5) ? (tm.armJointsDeg[5] / 80.0f) : ((tm.armJointsDeg[i] + 90.0f) / 180.0f);
+    drawCapsuleBar(fb, 180, y + 6, 48, 6, frac, th.gridDim, jCol);
   }
-
-  // Gravity Feedforward footer
-  canvas->setTextColor(C_MUTED);
-  canvas->setCursor(4, 134);
-  canvas->printf("\xEB_g: J2:%+d\xE6s J3:%+d\xE6s J4:%+d\xE6s", tm.armGravityFfUs[0], tm.armGravityFfUs[1], tm.armGravityFfUs[2]);
-  canvas->setCursor(4, 145);
-  canvas->print("JOY L/R:SELECT | KNOB:NUDGE ANGLE");
+  drawPrintfAA(fb, FONT_MICRO, 120, 144, th.textMuted, ALIGN_CENTER, "FF J2:%+d J3:%+d J4:%+d us",
+               tm.armGravityFfUs[0], tm.armGravityFfUs[1], tm.armGravityFfUs[2]);
 }
 
 void DisplayUI::drawArmControl(const RemoteTelemetry &tm) {
-  drawHeader(tm, "ARM CONTROL MAP");
+  const UiThemePalette &th = uiTheme(tm.uiTheme);
+  uint16_t *fb = canvas->getFramebuffer();
+  drawHeader(tm, "ARM CTRL", 2, 3);
+  if (!fb) return;
 
-  const char *ctrlTitles[4] = {"DISCRETE JOINT JOG", "CARTESIAN COORDINATES", "IMU AIR REMOTE TILT", "STORED PRESET POSES"};
-  canvas->fillRoundRect(6, 18, CW - 12, 20, 4, 0x18E3);
-  canvas->drawRoundRect(6, 18, CW - 12, 20, 4, C_CYAN);
-  canvas->setTextSize(1);
-  canvas->setTextColor(C_YELLOW);
-  canvas->setCursor(14, 24);
-  canvas->printf("MODE %d/4: %s", tm.armCtrlMode + 1, ctrlTitles[tm.armCtrlMode % 4]);
+  const char *ctrlTitles[4] = {"DISCRETE JOINT JOG", "CARTESIAN IK SPACE", "IMU AIR TILT", "STORED PRESETS"};
+  drawCard(fb, 4, 20, 232, 22, 5, th, true, th.accent);
+  drawPrintfAA(fb, FONT_BOLD, 12, 24, th.accent, ALIGN_LEFT, "MODE %d/4  %s", tm.armCtrlMode + 1, ctrlTitles[tm.armCtrlMode % 4]);
 
-  // Content card
-  canvas->fillRoundRect(6, 42, CW - 12, 94, 4, 0x0841);
-  canvas->drawRoundRect(6, 42, CW - 12, 94, 4, C_BORDER);
-  canvas->setTextColor(C_TEXT);
-
+  drawCard(fb, 4, 46, 232, 94, 6, th, false);
   switch (tm.armCtrlMode) {
     case ARM_CTRL_CARTESIAN:
-      canvas->setCursor(12, 48); canvas->print("- JOY X/Y: Fore/Aft & Left/Right");
-      canvas->setCursor(12, 60); canvas->print("- KNOB:    Elevate Tool Z Height");
-      canvas->setCursor(12, 72); canvas->print("- IO7 BTN: Dead-man Clutch Hold");
-      canvas->setCursor(12, 84); canvas->print("- IO8 BTN: Toggle Gripper Claw");
-      canvas->setTextColor(C_CYAN);
-      canvas->setCursor(12, 102); canvas->printf("TCP: [%+.0f, %+.0f, %+.0f] mm", tm.armTcpMm[0], tm.armTcpMm[1], tm.armTcpMm[2]);
-      canvas->setCursor(12, 116); canvas->printf("Claw Aperture: %d%% (SG90 %s)", (int)(tm.armJointsDeg[5]*100.0f/80.0f), tm.armGripStalled ? "STALL" : "OK");
+      drawTextAA(fb, FONT_UI, 12, 54, "JOY X/Y : Fore-Aft & Lateral IK", th.text, ALIGN_LEFT);
+      drawTextAA(fb, FONT_UI, 12, 70, "KNOB    : Elevate Tool Z", th.textSub, ALIGN_LEFT);
+      drawTextAA(fb, FONT_UI, 12, 86, "IO7/IO8 : Clutch / Toggle Claw", th.textSub, ALIGN_LEFT);
+      drawPrintfAA(fb, FONT_UI, 12, 114, th.accent, ALIGN_LEFT, "TCP [%+.0f, %+.0f, %+.0f] mm",
+                   tm.armTcpMm[0], tm.armTcpMm[1], tm.armTcpMm[2]);
       break;
     case ARM_CTRL_JOINT:
-      canvas->setCursor(12, 48); canvas->print("- JOY L/R: Cycle Active Joint (J1..J6)");
-      canvas->setCursor(12, 60); canvas->print("- KNOB:    Jog Angle (+/- 1.0 deg)");
-      canvas->setCursor(12, 72); canvas->print("- JOY U/D: Rapid Jog (+/- 5.0 deg)");
-      canvas->setCursor(12, 84); canvas->print("- IO8 BTN: Gripper Toggle (Open/Close)");
-      canvas->setTextColor(C_GREEN);
-      canvas->setCursor(12, 104); canvas->printf("Active: J%d Target: %+.1f deg", tm.armActiveJoint + 1, tm.armTargetDeg[tm.armActiveJoint]);
+      drawTextAA(fb, FONT_UI, 12, 54, "JOY L/R : Cycle J1..J6", th.text, ALIGN_LEFT);
+      drawTextAA(fb, FONT_UI, 12, 70, "KNOB    : Fine Jog +/- 1.0\x7F", th.textSub, ALIGN_LEFT);
+      drawTextAA(fb, FONT_UI, 12, 86, "JOY U/D : Rapid +/- 5.0\x7F", th.textSub, ALIGN_LEFT);
+      drawPrintfAA(fb, FONT_UI, 12, 114, th.ok, ALIGN_LEFT, "Active J%d Target %+.1f\x7F",
+                   tm.armActiveJoint + 1, tm.armTargetDeg[tm.armActiveJoint]);
       break;
     case ARM_CTRL_AIR_TILT:
-      canvas->setCursor(12, 48); canvas->print("- QMI8658 6-Axis Motion Engine");
-      canvas->setCursor(12, 60); canvas->print("- PITCH:   Wrist Pitch (+/- 85 deg)");
-      canvas->setCursor(12, 72); canvas->print("- ROLL:    Wrist Roll (+/- 90 deg)");
-      canvas->setCursor(12, 84); canvas->print("- IO7 BTN: Clutch (Hold to Stream)");
-      canvas->setTextColor(C_YELLOW);
-      canvas->setCursor(12, 104); canvas->printf("Remote Tilt: P:%+.1f R:%+.1f", tm.ctrlPitchDeg, tm.ctrlRollDeg);
+      drawTextAA(fb, FONT_UI, 12, 54, "QMI8658 : Wrist Pitch / Roll", th.text, ALIGN_LEFT);
+      drawTextAA(fb, FONT_UI, 12, 70, "IO7 BTN : Dead-man Stream", th.textSub, ALIGN_LEFT);
+      drawPrintfAA(fb, FONT_UI, 12, 114, th.warn, ALIGN_LEFT, "Remote P:%+.1f\x7F  R:%+.1f\x7F",
+                   tm.ctrlPitchDeg, tm.ctrlRollDeg);
       break;
     case ARM_CTRL_PRESETS:
-      canvas->setCursor(12, 48); canvas->print("- Select Preset with KNOB");
-      canvas->setCursor(12, 60); canvas->print("- Press JOY BTN to Execute");
-      const char *pNames[7] = {"Home Default", "Vertical Candle", "Ready Pick", "Grasp Low", "Place Left", "Place Right", "Compact Stow"};
-      canvas->setTextColor(C_GREEN);
-      canvas->setCursor(12, 80); canvas->printf("-> %s", pNames[tm.armPresetIdx % 7]);
-      canvas->setTextColor(C_MUTED);
-      canvas->setCursor(12, 98); canvas->print("Applies Minimum-Jerk S-Curve");
+      drawTextAA(fb, FONT_UI, 12, 54, "KNOB : Select Preset Pose", th.text, ALIGN_LEFT);
+      drawTextAA(fb, FONT_UI, 12, 70, "JOY  : Execute S-Curve Trajectory", th.textSub, ALIGN_LEFT);
+      drawPrintfAA(fb, FONT_BOLD, 12, 108, th.ok, ALIGN_LEFT, "-> %s", ARM_PRESET_NAMES[tm.armPresetIdx % 7]);
       break;
   }
-
-  canvas->setTextColor(C_MUTED);
-  canvas->setCursor(4, 144);
-  canvas->print("JOY BTN:NEXT MODE | ENC SW:TOGGLE VIEW");
+  drawTextAA(fb, FONT_MICRO, 120, 144, "JOY BTN:NEXT MODE  |  SW:VIEW", th.textMuted, ALIGN_CENTER);
 }
 
 void DisplayUI::draw2wdMap(const RemoteTelemetry &tm) {
-  drawHeader(tm, "2WD 8x8 SLAM");
-  const int vx = 4, vy = 17, vw = 144, vh = 123;
-  const int cx = vx + vw / 2;
-  const int cy = vy + vh / 2;
-  const float radPx = 54.0f;
+  const UiThemePalette &th = uiTheme(tm.uiTheme);
+  uint16_t *fb = canvas->getFramebuffer();
+  drawHeader(tm, "2WD SLAM", 0, 4);
+  if (!fb) return;
 
-  canvas->drawRect(vx, vy, vw, vh, C_BORDER);
-  canvas->drawFastHLine(vx + 2, cy, vw - 4, 0x0841);
-  canvas->drawFastVLine(cx, vy + 2, vh - 4, 0x0841);
-  canvas->drawCircle(cx, cy, 27, 0x10A2);
-  canvas->drawCircle(cx, cy, 54, 0x10A2);
+  const int vx = 4, vy = 20, vw = 136, vh = 122;
+  drawCard(fb, vx, vy, vw, vh, 6, th, false);
+  const float cx = (float)(vx + vw / 2), cy = (float)(vy + vh / 2);
+  const float radPx = 52.0f;
+
+  // Radar range rings (0.9m and 1.8m) & crosshairs
+  drawCircleAA(fb, cx, cy, 26.0f, th.gridDim, 210);
+  drawCircleAA(fb, cx, cy, 52.0f, th.grid, 210);
+  drawHLine(fb, vx + 6, (int)cy, vw - 12, th.gridDim, 140);
+  drawVLine(fb, (int)cx, vy + 6, vh - 12, th.gridDim, 140);
 
   if (tm.r2wdLinked) {
     float dSq = (tm.r2wdXmm - r2wdLastTrailMmX) * (tm.r2wdXmm - r2wdLastTrailMmX) +
@@ -697,11 +572,10 @@ void DisplayUI::draw2wdMap(const RemoteTelemetry &tm) {
   float psi = (float)tm.r2wdYawCdeg * ((float)M_PI / 18000.0f);
   bool tofOk = tm.r2wdLinked && ((tm.r2wdStatusFlags & R2WD_STATUS_TOF_OK) != 0);
 
-  // Project single VL53L5CX 8x8 / 4x4 columns into persistent 2D obstacle cloud
   if (tofOk && tm.r2wdHasGrid) {
     int dim = (tm.r2wdGridRes == 16) ? 4 : 8;
     int rStart = (dim == 8) ? 1 : 0;
-    int rEnd = (dim == 8) ? 5 : 3; // exclude floor rows
+    int rEnd = (dim == 8) ? 5 : 3;
     for (int c = 0; c < dim; c++) {
       uint16_t bestMm = 4000;
       for (int r = rStart; r < rEnd; r++) {
@@ -723,8 +597,7 @@ void DisplayUI::draw2wdMap(const RemoteTelemetry &tm) {
             r2wdObsDots[i].x = 0.6f * r2wdObsDots[i].x + 0.4f * wx;
             r2wdObsDots[i].y = 0.6f * r2wdObsDots[i].y + 0.4f * wy;
             r2wdObsDots[i].age = 0;
-            merged = true;
-            break;
+            merged = true; break;
           }
         }
         if (!merged) {
@@ -736,510 +609,303 @@ void DisplayUI::draw2wdMap(const RemoteTelemetry &tm) {
     }
   }
 
-  const float rBoundMm = 1800.0f;
-  const float s = radPx / rBoundMm;
-  const float rxMm = (float)tm.r2wdXmm;
-  const float ryMm = (float)tm.r2wdYmm;
+  const float s = radPx / 1800.0f;
+  const float rxMm = (float)tm.r2wdXmm, ryMm = (float)tm.r2wdYmm;
 
-  // World home origin marker moving relative to ego-centered rover
-  int hu = cx - (int)lroundf((0.0f - ryMm) * s);
-  int hv = cy - (int)lroundf((0.0f - rxMm) * s);
-  if (hu > vx + 3 && hu < vx + vw - 3 && hv > vy + 3 && hv < vy + vh - 3) {
-    canvas->drawFastHLine(hu - 3, hv, 7, 0x39E7);
-    canvas->drawFastVLine(hu, hv - 3, 7, 0x39E7);
+  // World home origin marker
+  float hu = cx - (0.0f - ryMm) * s;
+  float hv = cy - (0.0f - rxMm) * s;
+  if (hu > vx + 5 && hu < vx + vw - 5 && hv > vy + 5 && hv < vy + vh - 5) {
+    drawLineAA(fb, hu - 3.0f, hv, hu + 3.0f, hv, th.textMuted, 170);
+    drawLineAA(fb, hu, hv - 3.0f, hu, hv + 3.0f, th.textMuted, 170);
   }
 
-  // Draw mapped obstacle points relative to rover position (ego-centered)
+  // Persisted obstacles
   for (int i = 0; i < (int)r2wdObsCount; i++) {
-    int ou = cx - (int)lroundf((r2wdObsDots[i].y - ryMm) * s);
-    int ov = cy - (int)lroundf((r2wdObsDots[i].x - rxMm) * s);
-    if (ou > vx + 1 && ou < vx + vw - 2 && ov > vy + 1 && ov < vy + vh - 2) {
-      canvas->fillRect(ou - 1, ov - 1, 2, 2, C_ORANGE);
+    float ou = cx - (r2wdObsDots[i].y - ryMm) * s;
+    float ov = cy - (r2wdObsDots[i].x - rxMm) * s;
+    if (ou > vx + 3 && ou < vx + vw - 4 && ov > vy + 3 && ov < vy + vh - 4) {
+      fillCircleAA(fb, ou, ov, 1.4f, th.warn, 220);
     }
   }
 
+  // Breadcrumb path trail
   for (int i = 0; i < (int)r2wdTrailN - 1; i++) {
     int idx1 = (r2wdTrailHead - 1 - i + 64) % 64;
     int idx2 = (r2wdTrailHead - 2 - i + 64) % 64;
-    int u1 = cx - (int)lroundf((r2wdTrail[idx1].y - ryMm) * s);
-    int v1 = cy - (int)lroundf((r2wdTrail[idx1].x - rxMm) * s);
-    int u2 = cx - (int)lroundf((r2wdTrail[idx2].y - ryMm) * s);
-    int v2 = cy - (int)lroundf((r2wdTrail[idx2].x - rxMm) * s);
-    if (u1 > vx && u1 < vx + vw && v1 > vy && v1 < vy + vh &&
-        u2 > vx && u2 < vx + vw && v2 > vy && v2 < vy + vh) {
-      canvas->drawLine(u1, v1, u2, v2, (i < 16) ? C_GREEN : C_CYAN);
-    }
+    float u1 = cx - (r2wdTrail[idx1].y - ryMm) * s;
+    float v1 = cy - (r2wdTrail[idx1].x - rxMm) * s;
+    float u2 = cx - (r2wdTrail[idx2].y - ryMm) * s;
+    float v2 = cy - (r2wdTrail[idx2].x - rxMm) * s;
+    drawLineAAClip(fb, u1, v1, u2, v2, vx + 2, vy + 2, vx + vw - 3, vy + vh - 3,
+                   (i < 16) ? th.ok : th.accent, (uint8_t)constrain(235 - i * 3, 60, 235));
   }
 
-  // Always anchor the rover dead center on the map screen!
-  const int ru = cx;
-  const int rv = cy;
+  // Ego-anchored heading chevron & 45-deg VL53L5CX cone
   float du = -sinf(psi), dv = -cosf(psi);
   float nu = -dv, nv = du;
 
-  // Draw single 45-deg VL53L5CX frustum cone
   if (tofOk) {
-    float coneLen = constrain((float)min((uint16_t)1600, tm.r2wdMinFrontMm) * s, 10.0f, 44.0f);
+    float coneLen = constrain((float)min((uint16_t)1600, tm.r2wdMinFrontMm) * s, 12.0f, 44.0f);
     float aL = psi + 0.3927f, aR = psi - 0.3927f;
-    int lu = constrain(ru + (int)lroundf(-sinf(aL) * coneLen), vx + 2, vx + vw - 2);
-    int lv = constrain(rv + (int)lroundf(-cosf(aL) * coneLen), vy + 2, vy + vh - 2);
-    int rru = constrain(ru + (int)lroundf(-sinf(aR) * coneLen), vx + 2, vx + vw - 2);
-    int rrv = constrain(rv + (int)lroundf(-cosf(aR) * coneLen), vy + 2, vy + vh - 2);
-    uint16_t cc = r2wdRangeCol(tm.r2wdMinFrontMm);
-    canvas->drawLine(ru, rv, lu, lv, cc);
-    canvas->drawLine(ru, rv, rru, rrv, cc);
-    canvas->drawLine(lu, lv, rru, rrv, cc);
+    float lu = cx - sinf(aL) * coneLen, lv = cy - cosf(aL) * coneLen;
+    float ru2 = cx - sinf(aR) * coneLen, rv2 = cy - cosf(aR) * coneLen;
+    uint16_t cc = thermalRange565(tm.r2wdMinFrontMm, th);
+    fillTriangleClip(fb, cx, cy, lu, lv, ru2, rv2, vx + 2, vy + 2, vx + vw - 3, vy + vh - 3, cc, 42);
+    drawLineAAClip(fb, cx, cy, lu, lv, vx + 2, vy + 2, vx + vw - 3, vy + vh - 3, cc, 200);
+    drawLineAAClip(fb, cx, cy, ru2, rv2, vx + 2, vy + 2, vx + vw - 3, vy + vh - 3, cc, 200);
+    drawLineAAClip(fb, lu, lv, ru2, rv2, vx + 2, vy + 2, vx + vw - 3, vy + vh - 3, cc, 170);
   }
 
-  // Draw front 0-deg low ultrasonic arc ahead of rover when active
   const bool frontUsActive = tm.r2wdLinked && ((tm.r2wdAuxMask & R2WD_AUX_SENS_US_FRONT) != 0);
   if (frontUsActive) {
-    float fUsLen = (tm.r2wdSideLeftMm < R2WD_TOF_INVALID_MM) ? constrain((float)tm.r2wdSideLeftMm * s, 9.0f, 34.0f) : 30.0f;
-    uint16_t fUsCol = r2wdRangeCol(tm.r2wdSideLeftMm);
-    const float fStart = psi - 0.34f;
-    const float fEnd = psi + 0.34f;
-    int pfU = 0, pfV = 0;
-    for (int seg = 0; seg <= 4; seg++) {
-      float ang = fStart + (fEnd - fStart) * ((float)seg / 4.0f);
-      int fu = constrain(ru + (int)lroundf(-sinf(ang) * fUsLen), vx + 2, vx + vw - 2);
-      int fv = constrain(rv + (int)lroundf(-cosf(ang) * fUsLen), vy + 2, vy + vh - 2);
-      if (seg > 0) {
-        canvas->drawLine(pfU, pfV, fu, fv, fUsCol);
-        if (tm.r2wdSideLeftMm < 1400) {
-          int pu2 = constrain(ru + (int)lroundf(-sinf(fStart + (fEnd - fStart) * ((float)(seg - 1) / 4.0f)) * (fUsLen + 2.0f)), vx + 2, vx + vw - 2);
-          int pv2 = constrain(rv + (int)lroundf(-cosf(fStart + (fEnd - fStart) * ((float)(seg - 1) / 4.0f)) * (fUsLen + 2.0f)), vy + 2, vy + vh - 2);
-          int fu2 = constrain(ru + (int)lroundf(-sinf(ang) * (fUsLen + 2.0f)), vx + 2, vx + vw - 2);
-          int fv2 = constrain(rv + (int)lroundf(-cosf(ang) * (fUsLen + 2.0f)), vy + 2, vy + vh - 2);
-          canvas->drawLine(pu2, pv2, fu2, fv2, fUsCol);
-        }
-      }
-      pfU = fu; pfV = fv;
-    }
+    float fLen = (tm.r2wdSideLeftMm < R2WD_TOF_INVALID_MM) ? constrain((float)tm.r2wdSideLeftMm * s, 10.0f, 32.0f) : 28.0f;
+    uint16_t fCol = thermalRange565(tm.r2wdSideLeftMm, th);
+    drawBearingArcAA(fb, cx, cy, fLen, -psi - 0.36f, -psi + 0.36f, 1.6f, fCol, 210, 8);
   }
 
-  // Draw rear 180-deg ultrasonic arc/bar behind rover if rear sensor active (or dim reference arc)
   const bool rearActive = tm.r2wdLinked && ((tm.r2wdAuxMask & R2WD_AUX_SENS_US_REAR) != 0);
   const bool rearStop = tm.r2wdLinked && (((tm.r2wdAuxMask & R2WD_AUX_FLAG_REAR_STOP) != 0) || ((tm.r2wdCliffMask & 0x01) != 0));
-  float rearLen = rearActive
-                      ? ((tm.r2wdRearMm < R2WD_TOF_INVALID_MM) ? constrain((float)tm.r2wdRearMm * s, 9.0f, 34.0f) : 30.0f)
-                      : 14.0f;
-  uint16_t rearCol = rearActive ? (rearStop ? C_RED : r2wdRangeCol(tm.r2wdRearMm)) : 0x2965;
-  const float bStart = psi + (float)M_PI - 0.50f;
-  const float bEnd = psi + (float)M_PI + 0.50f;
-  const int bSegs = 6;
-  int pArcU = 0, pArcV = 0;
-  int bStartU = ru, bStartV = rv, bEndU = ru, bEndV = rv;
-  for (int seg = 0; seg <= bSegs; seg++) {
-    float ang = bStart + (bEnd - bStart) * ((float)seg / (float)bSegs);
-    int au = constrain(ru + (int)lroundf(-sinf(ang) * rearLen), vx + 2, vx + vw - 2);
-    int av = constrain(rv + (int)lroundf(-cosf(ang) * rearLen), vy + 2, vy + vh - 2);
-    if (seg == 0) { bStartU = au; bStartV = av; }
-    if (seg == bSegs) { bEndU = au; bEndV = av; }
-    if (seg > 0) {
-      canvas->drawLine(pArcU, pArcV, au, av, rearCol);
-      if (rearActive && (tm.r2wdRearMm < 1400 || rearStop)) {
-        int au2 = constrain(ru + (int)lroundf(-sinf(ang) * (rearLen + 2.0f)), vx + 2, vx + vw - 2);
-        int av2 = constrain(rv + (int)lroundf(-cosf(ang) * (rearLen + 2.0f)), vy + 2, vy + vh - 2);
-        int pu2 = constrain(ru + (int)lroundf(-sinf(bStart + (bEnd - bStart) * ((float)(seg - 1) / (float)bSegs)) * (rearLen + 2.0f)), vx + 2, vx + vw - 2);
-        int pv2 = constrain(rv + (int)lroundf(-cosf(bStart + (bEnd - bStart) * ((float)(seg - 1) / (float)bSegs)) * (rearLen + 2.0f)), vy + 2, vy + vh - 2);
-        canvas->drawLine(pu2, pv2, au2, av2, rearCol);
-      }
-    }
-    pArcU = au; pArcV = av;
-  }
   if (rearActive) {
-    canvas->drawLine(ru, rv, bStartU, bStartV, rearCol);
-    canvas->drawLine(ru, rv, bEndU, bEndV, rearCol);
+    float rLen = (tm.r2wdRearMm < R2WD_TOF_INVALID_MM) ? constrain((float)tm.r2wdRearMm * s, 10.0f, 32.0f) : 28.0f;
+    uint16_t rCol = rearStop ? th.danger : thermalRange565(tm.r2wdRearMm, th);
+    drawBearingArcAA(fb, cx, cy, rLen, -psi + (float)M_PI - 0.42f, -psi + (float)M_PI + 0.42f, 1.6f, rCol, 210, 8);
   }
 
-  uint16_t arrowCol = tm.r2wdEStop ? C_RED : (tm.r2wdLinked ? C_GREEN : C_YELLOW);
-  canvas->fillTriangle(
-    ru + (int)lroundf(du * 9.0f), rv + (int)lroundf(dv * 9.0f),
-    ru + (int)lroundf(-du * 6.0f - nu * 5.0f), rv + (int)lroundf(-dv * 6.0f - nv * 5.0f),
-    ru + (int)lroundf(-du * 6.0f + nu * 5.0f), rv + (int)lroundf(-dv * 6.0f + nv * 5.0f),
-    arrowCol
-  );
+  uint16_t arrowCol = tm.r2wdEStop ? th.danger : (tm.r2wdLinked ? th.ok : th.warn);
+  fillTriangleClip(fb, cx + du * 8.5f, cy + dv * 8.5f,
+                   cx - du * 5.0f - nu * 4.5f, cy - dv * 5.0f - nv * 4.5f,
+                   cx - du * 5.0f + nu * 4.5f, cy - dv * 5.0f + nv * 4.5f,
+                   vx + 2, vy + 2, vx + vw - 3, vy + vh - 3, arrowCol);
 
-  // Right Telemetry Summary Column
-  const int rx = 154;
-  uint16_t mCol = tm.r2wdEStop ? C_RED
-                : ((tm.r2wdMode == R2WD_MODE_AUTO_MAP || tm.r2wdMode == R2WD_MODE_SEMI_AUTO) ? C_CYAN : C_YELLOW);
-  canvas->fillRoundRect(rx, 17, 82, 15, 3, tm.r2wdEStop ? 0x4800 : C_CARD);
-  canvas->drawRoundRect(rx, 17, 82, 15, 3, mCol);
-  canvas->setTextSize(1);
-  canvas->setTextColor(mCol);
-  canvas->setCursor(rx + 6, 21);
-  canvas->print(tm.r2wdEStop ? "E-STOP" : r2wdModeLabel(tm.r2wdMode));
+  // Right Telemetry Column (x=144..236)
+  const int rx = 144, rw = 92;
+  uint16_t mCol = tm.r2wdEStop ? th.danger
+                : ((tm.r2wdMode == R2WD_MODE_AUTO_MAP || tm.r2wdMode == R2WD_MODE_SEMI_AUTO) ? th.accent : th.warn);
+  drawPill(fb, rx, 20, rw, 19, tm.r2wdEStop ? lerp565(th.danger, th.bg, 180) : th.cardSel,
+           mCol, tm.r2wdEStop ? "E-STOP" : r2wdModeLabel(tm.r2wdMode), FONT_UI, mCol, mCol);
 
-  canvas->setTextColor(tm.r2wdLinked ? C_GREEN : C_YELLOW);
-  canvas->setCursor(rx, 35);
-  if (tm.r2wdLinked) canvas->printf("LINK OK CH%02u", tm.r2wdWifiCh);
-  else canvas->printf("WAIT CH%02u..", tm.r2wdWifiCh);
-
-  canvas->setCursor(rx, 46);
+  drawCard(fb, rx, 42, rw, 44, 5, th, false);
+  drawPrintfAA(fb, FONT_MICRO, rx + 6, 46, tm.r2wdLinked ? th.ok : th.warn, ALIGN_LEFT,
+               tm.r2wdLinked ? "CH%02u LIVE" : "SCAN CH%02u", tm.r2wdWifiCh);
   if (!tm.r2wdLinked) {
-    canvas->setTextColor(C_MUTED); canvas->print("FRONT: --");
+    drawTextAA(fb, FONT_UI, rx + 6, 57, "TOF  --", th.textMuted, ALIGN_LEFT);
   } else if (tofOk) {
-    canvas->setTextColor(r2wdRangeCol(tm.r2wdMinFrontMm));
-    if (tm.r2wdMinFrontMm < R2WD_TOF_INVALID_MM) canvas->printf("FRONT: %3dcm", (int)(tm.r2wdMinFrontMm / 10));
-    else canvas->print("FRONT: CLEAR");
+    uint16_t fc = thermalRange565(tm.r2wdMinFrontMm, th);
+    if (tm.r2wdMinFrontMm < R2WD_TOF_INVALID_MM) {
+      drawPrintfAA(fb, FONT_UI, rx + 6, 57, fc, ALIGN_LEFT, "TOF %3dcm", (int)(tm.r2wdMinFrontMm / 10));
+    } else {
+      drawTextAA(fb, FONT_UI, rx + 6, 57, "TOF CLEAR", th.ok, ALIGN_LEFT);
+    }
   } else {
-    canvas->setTextColor(C_RED);
-    if (tm.r2wdTofDiag & 0x80) canvas->print("TOF: LOADING");
-    else if (tm.r2wdTofDiag & 0x40) canvas->print("TOF: START..");
-    else if (tm.r2wdI2cCount == 0) canvas->print("I2C ERR 19/23");
-    else canvas->print("TOF: OFFLINE");
+    drawTextAA(fb, FONT_UI, rx + 6, 57, "TOF INIT", th.danger, ALIGN_LEFT);
   }
-
-  float spdMs = constrain(tm.r2wdLinMms / 1000.0f, -9.99f, 9.99f);
-  canvas->setTextColor(C_CYAN);
-  canvas->setCursor(rx, 57); canvas->printf("SPD:%+5.2fm/s", spdMs);
-
   int hdg = ((int)lroundf(tm.r2wdYawCdeg / 100.0f) % 360 + 360) % 360;
-  canvas->setTextColor(C_YELLOW);
-  canvas->setCursor(rx, 68); canvas->printf("HDG: %3d deg", hdg);
+  drawPrintfAA(fb, FONT_MICRO, rx + 6, 72, th.textSub, ALIGN_LEFT, "HDG %3d\x7F", hdg);
+  drawPrintfAA(fb, FONT_MICRO, rx + rw - 5, 72, th.accent, ALIGN_RIGHT, "%+4.2fm/s", constrain(tm.r2wdLinMms / 1000.0f, -9.9f, 9.9f));
 
-  float posXm = constrain(tm.r2wdXmm / 1000.0f, -9.9f, 9.9f);
-  float posYm = constrain(tm.r2wdYmm / 1000.0f, -9.9f, 9.9f);
-  canvas->setTextColor(C_TEXT);
-  canvas->setCursor(rx, 79); canvas->printf("POS:%+4.1f,%+4.1f", posXm, posYm);
+  // Pose, Encoders & US Capsule Bars Card
+  drawCard(fb, rx, 89, rw, 53, 5, th, false);
+  drawPrintfAA(fb, FONT_MICRO, rx + 6, 94, th.text, ALIGN_LEFT, "X%+.1f Y%+.1f",
+               constrain(tm.r2wdXmm / 1000.0f, -9.9f, 9.9f), constrain(tm.r2wdYmm / 1000.0f, -9.9f, 9.9f));
+  drawPrintfAA(fb, FONT_MICRO, rx + 6, 106, th.accent2, ALIGN_LEFT, "L%+d R%+d", (int)tm.r2wdEncLeft, (int)tm.r2wdEncRight);
 
-  canvas->setTextColor(C_GREEN);
-  canvas->setCursor(rx, 90);  canvas->printf("SLOT L:%+6d", (int)tm.r2wdEncLeft);
-  canvas->setCursor(rx, 101); canvas->printf("SLOT R:%+6d", (int)tm.r2wdEncRight);
+  float fFrac = frontUsActive ? ((tm.r2wdSideLeftMm < R2WD_TOF_INVALID_MM) ? constrain((float)tm.r2wdSideLeftMm / 1500.0f, 0.03f, 1.0f) : 1.0f) : 0.0f;
+  float rFrac = rearActive ? (rearStop ? 0.04f : ((tm.r2wdRearMm < R2WD_TOF_INVALID_MM) ? constrain((float)tm.r2wdRearMm / 1500.0f, 0.03f, 1.0f) : 1.0f)) : 0.0f;
+  drawTextAA(fb, FONT_MICRO, rx + 6, 118, "F", th.textMuted, ALIGN_LEFT);
+  drawCapsuleBar(fb, rx + 15, 121, 30, 5, fFrac, th.gridDim, frontUsActive ? thermalRange565(tm.r2wdSideLeftMm, th) : th.textMuted);
+  drawTextAA(fb, FONT_MICRO, rx + 49, 118, "R", th.textMuted, ALIGN_LEFT);
+  drawCapsuleBar(fb, rx + 58, 121, 29, 5, rFrac, th.gridDim, rearActive ? (rearStop ? th.danger : thermalRange565(tm.r2wdRearMm, th)) : th.textMuted);
+  drawPrintfAA(fb, FONT_MICRO, rx + 6, 130, th.textMuted, ALIGN_LEFT, "PWR %2u%%  %s", tm.r2wdMaxPwmPct, tm.ctrlSource == CTRL_AIR_REMOTE ? "AIR" : "JOY");
 
-  canvas->setTextColor(C_TEXT);
-  canvas->setCursor(rx, 112); canvas->printf("PWR:%3u%% %s", tm.r2wdMaxPwmPct, tm.ctrlSource == CTRL_AIR_REMOTE ? "AIR" : "JOY");
-
-  canvas->setCursor(rx, 123);
-  if (frontUsActive || rearActive) {
-    char fTxt[6], rTxt[6];
-    if (!frontUsActive) strcpy(fTxt, "---");
-    else if (tm.r2wdSideLeftMm < R2WD_TOF_INVALID_MM) snprintf(fTxt, sizeof fTxt, "%3d", (int)(tm.r2wdSideLeftMm / 10));
-    else strcpy(fTxt, "CLR");
-    if (!rearActive) strcpy(rTxt, "---");
-    else if (rearStop) strcpy(rTxt, "STP");
-    else if (tm.r2wdRearMm < R2WD_TOF_INVALID_MM) snprintf(rTxt, sizeof rTxt, "%3d", (int)(tm.r2wdRearMm / 10));
-    else strcpy(rTxt, "CLR");
-
-    uint16_t fCol = frontUsActive ? r2wdRangeCol(tm.r2wdSideLeftMm) : C_MUTED;
-    uint16_t rCol = rearActive ? rearCol : C_MUTED;
-    uint16_t usCol = (rearStop || (frontUsActive && tm.r2wdSideLeftMm < 250) || (rearActive && tm.r2wdRearMm < 250))
-                         ? C_RED
-                         : (((frontUsActive && tm.r2wdSideLeftMm <= 600) || (rearActive && tm.r2wdRearMm <= 600)) ? C_ORANGE : C_GREEN);
-    canvas->setTextColor(usCol);
-    canvas->printf("US F:%-3s R:%-3s", fTxt, rTxt);
-    int fBarVal = frontUsActive ? ((tm.r2wdSideLeftMm < R2WD_TOF_INVALID_MM) ? constrain((int)tm.r2wdSideLeftMm, 40, 1500) : 1500) : 0;
-    int rBarVal = rearActive ? (rearStop ? 40 : ((tm.r2wdRearMm < R2WD_TOF_INVALID_MM) ? constrain((int)tm.r2wdRearMm, 40, 1500) : 1500)) : 0;
-    bar(rx, 134, 40, 6, fBarVal, 1500, fCol);
-    bar(rx + 42, 134, 40, 6, rBarVal, 1500, rCol);
-  } else {
-    bool imuOk = tm.r2wdLinked && ((tm.r2wdStatusFlags & R2WD_STATUS_IMU_OK) != 0);
-    canvas->setTextColor(tm.r2wdLinked ? (imuOk ? C_GREEN : C_RED) : C_MUTED);
-    canvas->printf("IMU:%s", tm.r2wdLinked ? (imuOk ? "OK" : "OFF") : "--");
-  }
-
-  canvas->setTextColor(C_MUTED);
-  canvas->setCursor(4, 144);
-  canvas->print("ENC SW:8x8 GRID | JOY:MODE | IO7:STOP");
+  drawTextAA(fb, FONT_MICRO, 120, 144, "SW:PC MAP  |  JOY:MODE  |  IO7:STOP", th.textMuted, ALIGN_CENTER);
 }
 
 void DisplayUI::draw2wdServerMap(const RemoteTelemetry &tm) {
-  drawHeader(tm, "PC 2D/3D MAP");
-  const int mx = 4, my = 16, mw = 128, mh = 128;
-  canvas->fillRect(mx, my, mw, mh, C_BG);
-  canvas->drawRect(mx - 1, my - 1, mw + 2, mh + 2, C_BORDER);
+  const UiThemePalette &th = uiTheme(tm.uiTheme);
+  uint16_t *fb = canvas->getFramebuffer();
+  drawHeader(tm, "PC MAP", 1, 4);
+  if (!fb) return;
+
+  const int mx = 4, my = 19, boxSz = 132;
+  drawCard(fb, mx, my, boxSz, boxSz, 5, th, false);
+  const int px0 = mx + 2, py0 = my + 2;
 
   if (tm.srvMapValid) {
+    uint16_t freeCol = th.isLight ? rgb565(226, 232, 240) : rgb565(22, 34, 48);
+    uint16_t wallCol = th.accent;
+    uint16_t surfCol = th.warn;
     for (int r = 0; r < 64; r++) {
-      int py = my + (63 - r) * 2;
+      int ry = py0 + (63 - r) * 2;
       int rowOff = r * 64;
       for (int c = 0; c < 64; c++) {
         int idx = rowOff + c;
         uint8_t v = (tm.srvMapBits[idx >> 2] >> ((idx & 3) * 2)) & 0x03;
         if (v == 0) continue;
-        uint16_t col = (v == 2) ? C_CYAN : ((v == 3) ? C_YELLOW : 0x1145);
-        canvas->fillRect(mx + c * 2, py, 2, 2, col);
+        uint16_t col = (v == 2) ? wallCol : ((v == 3) ? surfCol : freeCol);
+        int rx = px0 + c * 2;
+        putPx(fb, rx, ry, col); putPx(fb, rx + 1, ry, col);
+        putPx(fb, rx, ry + 1, col); putPx(fb, rx + 1, ry + 1, col);
       }
     }
-
     float resMm = (tm.srvResMm > 0) ? (float)tm.srvResMm : 125.0f;
     float gx = ((float)tm.srvRoverXmm - (float)tm.srvOriginXmm) / resMm;
     float gy = ((float)tm.srvRoverYmm - (float)tm.srvOriginYmm) / resMm;
     if (gx >= 1.0f && gx <= 62.0f && gy >= 1.0f && gy <= 62.0f) {
-      int ru = mx + (int)lroundf(gx * 2.0f);
-      int rv = my + (int)lroundf((63.0f - gy) * 2.0f);
+      float ru = (float)px0 + gx * 2.0f;
+      float rv = (float)py0 + (63.0f - gy) * 2.0f;
       float yaw = (float)tm.srvRoverYawCdeg * ((float)M_PI / 18000.0f);
       float du = cosf(yaw), dv = -sinf(yaw);
       float nu = -dv, nv = du;
-      uint16_t pCol = tm.r2wdEStop ? C_RED : C_GREEN;
-      canvas->fillTriangle(
-        ru + (int)lroundf(du * 6.0f), rv + (int)lroundf(dv * 6.0f),
-        ru + (int)lroundf(-du * 4.0f - nu * 4.0f), rv + (int)lroundf(-dv * 4.0f - nv * 4.0f),
-        ru + (int)lroundf(-du * 4.0f + nu * 4.0f), rv + (int)lroundf(-dv * 4.0f + nv * 4.0f),
-        pCol
-      );
+      fillTriangleClip(fb, ru + du * 6.5f, rv + dv * 6.5f,
+                       ru - du * 4.0f - nu * 4.0f, rv - dv * 4.0f - nv * 4.0f,
+                       ru - du * 4.0f + nu * 4.0f, rv - dv * 4.0f + nv * 4.0f,
+                       px0, py0, px0 + 127, py0 + 127, tm.r2wdEStop ? th.danger : th.ok);
     }
   } else {
-    canvas->setTextSize(1);
-    canvas->setTextColor(tm.srvWifiConnected ? C_YELLOW : C_ORANGE);
-    canvas->setCursor(mx + 14, my + 54);
-    canvas->print(tm.srvWifiConnected ? "SYNCING SERVER..." : "WAIT WIFI Ayush");
+    drawTextAA(fb, FONT_UI, mx + boxSz / 2, my + 56,
+               tm.srvWifiConnected ? "SYNCING PC..." : "WAIT WIFI", tm.srvWifiConnected ? th.accent : th.warn, ALIGN_CENTER);
   }
 
-  const int rx = 136;
-  uint16_t mCol = tm.r2wdEStop ? C_RED : (tm.r2wdMode == R2WD_MODE_AUTO_MAP ? C_CYAN : C_YELLOW);
-  canvas->fillRoundRect(rx, 17, 100, 15, 3, tm.r2wdEStop ? 0x4800 : C_CARD);
-  canvas->drawRoundRect(rx, 17, 100, 15, 3, mCol);
-  canvas->setTextSize(1);
-  canvas->setTextColor(mCol);
-  canvas->setCursor(rx + 6, 21);
-  canvas->print(tm.r2wdEStop ? "E-STOP" : r2wdModeLabel(tm.r2wdMode));
+  const int rx = 140, rw = 96;
+  uint16_t mCol = tm.r2wdEStop ? th.danger : ((tm.r2wdMode == R2WD_MODE_AUTO_MAP) ? th.accent : th.warn);
+  drawPill(fb, rx, 20, rw, 19, tm.r2wdEStop ? lerp565(th.danger, th.bg, 180) : th.cardSel,
+           mCol, tm.r2wdEStop ? "E-STOP" : r2wdModeLabel(tm.r2wdMode), FONT_UI, mCol, mCol);
 
-  canvas->setCursor(rx, 36);
-  canvas->setTextColor(tm.srvWifiConnected ? C_GREEN : C_YELLOW);
-  canvas->print(tm.srvWifiConnected ? "WIFI:Ayush OK" : "WIFI:CONNECT");
-
-  canvas->setTextColor(C_CYAN);
-  canvas->setCursor(rx, 48);
-  canvas->printf("SRV:%s", tm.srvIpStr);
-
+  drawCard(fb, rx, 42, rw, 36, 5, th, false);
+  drawTextAA(fb, FONT_MICRO, rx + 6, 46, tm.srvWifiConnected ? "WIFI: LINKED" : "WIFI: SEARCH",
+             tm.srvWifiConnected ? th.ok : th.warn, ALIGN_LEFT);
+  drawTextAA(fb, FONT_MICRO, rx + 6, 57, tm.srvIpStr, th.accent, ALIGN_LEFT);
   uint32_t ageS = tm.srvMapValid ? ((millis() - tm.srvMapUpdatedMs) / 1000u) : 999u;
-  canvas->setCursor(rx, 60);
-  canvas->setTextColor((tm.srvMapValid && ageS <= 5u) ? C_GREEN : C_ORANGE);
-  if (tm.srvMapValid) canvas->printf("SYNC: %lus ago", (unsigned long)ageS);
-  else canvas->print("SYNC: WAIT...");
+  drawPrintfAA(fb, FONT_MICRO, rx + 6, 67, (tm.srvMapValid && ageS <= 5u) ? th.ok : th.warn, ALIGN_LEFT,
+               tm.srvMapValid ? "SYNC %lus AGO" : "WAIT SYNC", (unsigned long)ageS);
 
-  canvas->setTextColor(C_CYAN);
-  canvas->setCursor(rx, 74);
-  canvas->printf("3D SQ : %u", (unsigned)tm.srvSurfels);
-
-  canvas->setTextColor(C_GREEN);
-  canvas->setCursor(rx, 86);
-  canvas->printf("FREE  : %u", (unsigned)tm.srvFreeCells);
-
-  canvas->setTextColor(C_ORANGE);
-  canvas->setCursor(rx, 98);
-  canvas->printf("WALLS : %u", (unsigned)tm.srvOccCells);
-
-  canvas->setTextColor(C_TEXT);
-  canvas->setCursor(rx, 110);
-  canvas->printf("GRID  : %umm", (unsigned)tm.srvResMm);
-
-  canvas->setTextColor(C_YELLOW);
-  canvas->setCursor(rx, 122);
-  canvas->printf("X:%+.1f Y:%+.1f", tm.srvRoverXmm / 1000.0f, tm.srvRoverYmm / 1000.0f);
-
-  canvas->setTextColor(C_MUTED);
-  canvas->setCursor(4, 146);
-  canvas->print("JOY:MODE | IO7:STOP | ENC SW:DRIVE");
+  drawCard(fb, rx, 81, rw, 62, 5, th, false);
+  drawPrintfAA(fb, FONT_MICRO, rx + 6, 86, th.accent, ALIGN_LEFT, "3D SURF  %u", (unsigned)tm.srvSurfels);
+  drawPrintfAA(fb, FONT_MICRO, rx + 6, 97, th.ok, ALIGN_LEFT, "FREE     %u", (unsigned)tm.srvFreeCells);
+  drawPrintfAA(fb, FONT_MICRO, rx + 6, 108, th.warn, ALIGN_LEFT, "WALLS    %u", (unsigned)tm.srvOccCells);
+  drawPrintfAA(fb, FONT_MICRO, rx + 6, 119, th.textSub, ALIGN_LEFT, "GRID %umm", (unsigned)tm.srvResMm);
+  drawPrintfAA(fb, FONT_MICRO, rx + 6, 130, th.text, ALIGN_LEFT, "X%+.1f Y%+.1f",
+               tm.srvRoverXmm / 1000.0f, tm.srvRoverYmm / 1000.0f);
 }
 
 void DisplayUI::draw2wdDrive(const RemoteTelemetry &tm) {
-  drawHeader(tm, "2WD AIR/DRIVE");
-  const int cx = 64, cy = 76;
+  const UiThemePalette &th = uiTheme(tm.uiTheme);
+  uint16_t *fb = canvas->getFramebuffer();
+  drawHeader(tm, "2WD DRIVE", 2, 4);
+  if (!fb) return;
 
-  canvas->drawCircle(cx, cy, 40, C_BORDER);
-  canvas->drawCircle(cx, cy, 39, 0x18C3);
-  canvas->drawCircle(cx, cy, 8, 0x10A2);
-  canvas->drawFastHLine(cx - 5, cy, 11, C_BORDER);
-  canvas->drawFastVLine(cx, cy - 5, 11, C_BORDER);
+  drawCard(fb, 4, 20, 106, 122, 6, th, false);
+  const float cx = 57.0f, cy = 81.0f;
+  drawCircleAA(fb, cx, cy, 40.0f, th.border, 220);
+  drawCircleAA(fb, cx, cy, 39.0f, th.grid, 150);
+  drawCircleAA(fb, cx, cy, 8.5f, th.grid, 190);
+  drawHLine(fb, 51, 81, 13, th.border, 200);
+  drawVLine(fb, 57, 75, 13, th.border, 200);
 
-  float effP = tm.ctrlPitchDeg;
-  float effR = -tm.ctrlRollDeg;
+  float effP = tm.ctrlPitchDeg, effR = -tm.ctrlRollDeg;
   if (tm.airAxis == 1) { effP = tm.ctrlRollDeg; effR = -tm.ctrlPitchDeg; }
   else if (tm.airAxis == 2) { effP = -tm.ctrlPitchDeg; effR = -tm.ctrlRollDeg; }
   else if (tm.airAxis == 3) { effP = tm.ctrlPitchDeg; effR = tm.ctrlRollDeg; }
   else if (tm.airAxis == 4) { effP = -tm.ctrlPitchDeg; effR = tm.ctrlRollDeg; }
   else if (tm.airAxis == 5) { effP = -tm.ctrlRollDeg; effR = tm.ctrlPitchDeg; }
 
-  int bx = cx, by = cy;
-  uint16_t bubbleCol = C_CYAN;
+  float bx = cx, by = cy;
+  uint16_t bubbleCol = th.accent;
   if (tm.ctrlSource == CTRL_AIR_REMOTE) {
-    float pClamped = constrain(effP, -25.0f, 25.0f);
-    float rClamped = constrain(effR, -35.0f, 35.0f);
-    int hy = cy - (int)(pClamped * 1.2f);
-    float rRad = rClamped * DEG_TO_RAD;
-    int hdx = (int)(cosf(rRad) * 24.0f);
-    int hdy = (int)(sinf(rRad) * 24.0f);
-    canvas->drawLine(cx - hdx, hy + hdy, cx + hdx, hy - hdy, 0x2145);
-
-    bx = cx + (int)constrain(effR * 1.35f, -34.0f, 34.0f);
-    by = cy - (int)constrain(effP * 1.35f, -34.0f, 34.0f);
+    float hy = cy - constrain(effP, -25.0f, 25.0f) * 1.15f;
+    float rRad = constrain(effR, -35.0f, 35.0f) * DEG_TO_RAD;
+    float hdx = cosf(rRad) * 23.0f, hdy = sinf(rRad) * 23.0f;
+    drawLineAAClip(fb, cx - hdx, hy + hdy, cx + hdx, hy - hdy, 7, 22, 107, 138, th.accent, 145);
+    bx = cx + constrain(effR * 1.32f, -33.0f, 33.0f);
+    by = cy - constrain(effP * 1.32f, -33.0f, 33.0f);
     bool inDeadband = (fabsf(effP) <= 9.0f && fabsf(effR) <= 9.0f);
-    bubbleCol = tm.r2wdEStop ? C_RED : (tm.deadmanEngaged ? (inDeadband ? C_GREEN : C_CYAN) : C_ORANGE);
+    bubbleCol = tm.r2wdEStop ? th.danger : (tm.deadmanEngaged ? (inDeadband ? th.ok : th.accent) : th.warn);
   } else {
-    bx = cx + (int)constrain((tm.r2wdCmdStrPm / 1000.0f) * 34.0f, -34.0f, 34.0f);
-    by = cy - (int)constrain((tm.r2wdCmdThrPm / 1000.0f) * 34.0f, -34.0f, 34.0f);
-    bubbleCol = tm.r2wdEStop ? C_RED : (tm.isTurbo ? C_YELLOW : C_GREEN);
+    bx = cx + constrain((tm.r2wdCmdStrPm / 1000.0f) * 33.0f, -33.0f, 33.0f);
+    by = cy - constrain((tm.r2wdCmdThrPm / 1000.0f) * 33.0f, -33.0f, 33.0f);
+    bubbleCol = tm.r2wdEStop ? th.danger : (tm.isTurbo ? th.warn : th.ok);
   }
-  canvas->drawLine(cx, cy, bx, by, 0x2987);
-  canvas->fillCircle(bx, by, 6, bubbleCol);
-  canvas->drawCircle(bx, by, 7, C_TEXT);
+  drawLineAA(fb, cx, cy, bx, by, th.borderHi, 200);
+  fillCircleAA(fb, bx, by, 5.8f, bubbleCol);
+  drawCircleAA(fb, bx, by, 6.2f, th.text, 220);
 
   const bool drvFrontUsOk = tm.r2wdLinked && ((tm.r2wdAuxMask & R2WD_AUX_SENS_US_FRONT) != 0);
   const bool drvRearOk = tm.r2wdLinked && ((tm.r2wdAuxMask & R2WD_AUX_SENS_US_REAR) != 0);
   const bool drvRearStop = tm.r2wdLinked && (((tm.r2wdAuxMask & R2WD_AUX_FLAG_REAR_STOP) != 0) || ((tm.r2wdCliffMask & 0x01) != 0));
-  const bool drvFrontWarn = drvFrontUsOk && (tm.r2wdSideLeftMm < 200 || (tm.r2wdSideLeftMm < 380 && tm.r2wdCmdThrPm > 100));
-  const bool drvRearWarn = drvRearOk && (drvRearStop || tm.r2wdRearMm < 250 || (tm.r2wdRearMm < 450 && tm.r2wdCmdThrPm < -100));
-
-  canvas->setTextSize(1);
-  canvas->setCursor(4, 17);
-  if (!tm.r2wdLinked) {
-    canvas->setTextColor(C_MUTED); canvas->print("F-US: --");
-  } else if (!drvFrontUsOk) {
-    canvas->setTextColor(C_MUTED); canvas->print("F-US: N/A");
-  } else if (tm.r2wdSideLeftMm < R2WD_TOF_INVALID_MM) {
-    canvas->setTextColor(r2wdRangeCol(tm.r2wdSideLeftMm));
-    canvas->printf("F-US:%3dcm", (int)(tm.r2wdSideLeftMm / 10));
-  } else {
-    canvas->setTextColor(C_GREEN); canvas->print("F-US: CLR");
-  }
-
-  canvas->setCursor(4, 26);
-  if (!tm.r2wdLinked) {
-    canvas->setTextColor(C_MUTED); canvas->print("R-US: --");
-  } else if (!drvRearOk) {
-    canvas->setTextColor(C_MUTED); canvas->print("R-US: N/A");
-  } else if (drvRearStop) {
-    canvas->setTextColor(C_RED); canvas->print("R-US:STOP!");
-  } else if (tm.r2wdRearMm < R2WD_TOF_INVALID_MM) {
-    canvas->setTextColor(r2wdRangeCol(tm.r2wdRearMm));
-    canvas->printf("R-US:%3dcm", (int)(tm.r2wdRearMm / 10));
-  } else {
-    canvas->setTextColor(C_GREEN); canvas->print("R-US: CLR");
-  }
-
   if (drvFrontUsOk && tm.r2wdSideLeftMm < 600) {
-    uint16_t fArcCol = r2wdRangeCol(tm.r2wdSideLeftMm);
-    for (int a = 145; a <= 202; a += 13) {
-      float a0 = (float)a * DEG_TO_RAD, a1 = (float)(a + 13) * DEG_TO_RAD;
-      canvas->drawLine(cx + (int)lroundf(sinf(a0) * 42.0f), cy + (int)lroundf(cosf(a0) * 42.0f),
-                       cx + (int)lroundf(sinf(a1) * 42.0f), cy + (int)lroundf(cosf(a1) * 42.0f), fArcCol);
-    }
+    drawBearingArcAA(fb, cx, cy, 42.0f, -0.45f, 0.45f, 2.0f, thermalRange565(tm.r2wdSideLeftMm, th), 235, 10);
   }
   if (drvRearOk && (drvRearStop || tm.r2wdRearMm < 600)) {
-    uint16_t arcCol = drvRearStop ? C_RED : r2wdRangeCol(tm.r2wdRearMm);
-    for (int a = -35; a <= 30; a += 13) {
-      float a0 = (float)a * DEG_TO_RAD, a1 = (float)(a + 13) * DEG_TO_RAD;
-      canvas->drawLine(cx + (int)lroundf(sinf(a0) * 42.0f), cy + (int)lroundf(cosf(a0) * 42.0f),
-                       cx + (int)lroundf(sinf(a1) * 42.0f), cy + (int)lroundf(cosf(a1) * 42.0f), arcCol);
-    }
+    drawBearingArcAA(fb, cx, cy, 42.0f, (float)M_PI - 0.50f, (float)M_PI + 0.50f, 2.0f,
+                     drvRearStop ? th.danger : thermalRange565(tm.r2wdRearMm, th), 235, 10);
   }
 
-  canvas->setTextSize(1);
-  canvas->setTextColor(tm.r2wdEStop ? C_RED : C_YELLOW);
-  canvas->setCursor(116, 19);
-  canvas->printf("MODE: %s", tm.r2wdEStop ? "E-STOP" : r2wdModeLabel(tm.r2wdMode));
+  // US top & bottom micro readouts inside gimbal card
+  if (!tm.r2wdLinked) drawTextAA(fb, FONT_MICRO, 10, 24, "F-US --", th.textMuted, ALIGN_LEFT);
+  else if (!drvFrontUsOk) drawTextAA(fb, FONT_MICRO, 10, 24, "F-US N/A", th.textMuted, ALIGN_LEFT);
+  else if (tm.r2wdSideLeftMm < R2WD_TOF_INVALID_MM) drawPrintfAA(fb, FONT_MICRO, 10, 24, thermalRange565(tm.r2wdSideLeftMm, th), ALIGN_LEFT, "F %dcm", (int)(tm.r2wdSideLeftMm / 10));
+  else drawTextAA(fb, FONT_MICRO, 10, 24, "F CLR", th.ok, ALIGN_LEFT);
 
-  canvas->setTextColor(C_TEXT);
-  canvas->setCursor(116, 31); canvas->printf("PITCH: %+5.1f", effP);
-  canvas->setCursor(116, 42); canvas->printf("ROLL : %+5.1f", effR);
+  if (!tm.r2wdLinked) drawTextAA(fb, FONT_MICRO, 104, 130, "R-US --", th.textMuted, ALIGN_RIGHT);
+  else if (!drvRearOk) drawTextAA(fb, FONT_MICRO, 104, 130, "R-US N/A", th.textMuted, ALIGN_RIGHT);
+  else if (drvRearStop) drawTextAA(fb, FONT_MICRO, 104, 130, "R STOP!", th.danger, ALIGN_RIGHT);
+  else if (tm.r2wdRearMm < R2WD_TOF_INVALID_MM) drawPrintfAA(fb, FONT_MICRO, 104, 130, thermalRange565(tm.r2wdRearMm, th), ALIGN_RIGHT, "R %dcm", (int)(tm.r2wdRearMm / 10));
+  else drawTextAA(fb, FONT_MICRO, 104, 130, "R CLR", th.ok, ALIGN_RIGHT);
+
+  // Right Controls Card
+  const int rx = 114, rw = 122;
+  uint16_t mCol = tm.r2wdEStop ? th.danger : th.accent;
+  drawPill(fb, rx, 20, 82, 18, tm.r2wdEStop ? lerp565(th.danger, th.bg, 180) : th.cardSel, mCol,
+           tm.r2wdEStop ? "E-STOP" : r2wdModeLabel(tm.r2wdMode), FONT_UI, mCol, mCol);
+  drawPill(fb, 199, 20, 37, 18, th.card, th.border, tm.ctrlSource == CTRL_AIR_REMOTE ? "AIR" : "JOY", FONT_MICRO, th.warn);
+
+  drawCard(fb, rx, 41, rw, 101, 5, th, false);
+  drawPrintfAA(fb, FONT_MICRO, rx + 7, 46, th.textSub, ALIGN_LEFT, "PIT %+5.1f\x7F", effP);
+  drawPrintfAA(fb, FONT_MICRO, rx + rw - 6, 46, th.textSub, ALIGN_RIGHT, "ROL %+5.1f\x7F", effR);
 
   int thrPct = tm.r2wdCmdThrPm / 10;
   int strPct = tm.r2wdCmdStrPm / 10;
-  canvas->setTextColor(C_MUTED); canvas->setCursor(116, 55); canvas->print("THROTTLE");
-  canvas->setTextColor(C_CYAN);  canvas->setCursor(184, 55); canvas->printf("%+4d%%", thrPct);
-  canvas->drawRect(116, 65, 116, 7, C_BORDER);
-  int tLen = constrain(abs(thrPct) * 56 / 100, 0, 56);
-  if (thrPct > 0) canvas->fillRect(174, 67, tLen, 3, C_GREEN);
-  else if (thrPct < 0) canvas->fillRect(174 - tLen, 67, tLen, 3, C_CYAN);
+  drawTextAA(fb, FONT_MICRO, rx + 7, 60, "THROTTLE", th.textMuted, ALIGN_LEFT);
+  drawPrintfAA(fb, FONT_MICRO, rx + rw - 6, 60, th.accent, ALIGN_RIGHT, "%+d%%", thrPct);
+  drawBipolarBar(fb, rx + 7, 71, rw - 14, 6, thrPct / 100.0f, th.gridDim, th.ok, th.accent, th.textMuted);
 
-  canvas->setTextColor(C_MUTED); canvas->setCursor(116, 76); canvas->print("STEER");
-  canvas->setTextColor(C_CYAN);  canvas->setCursor(184, 76); canvas->printf("%+4d%%", strPct);
-  canvas->drawRect(116, 86, 116, 7, C_BORDER);
-  int sLen = constrain(abs(strPct) * 56 / 100, 0, 56);
-  if (strPct > 0) canvas->fillRect(174, 88, sLen, 3, C_GREEN);
-  else if (strPct < 0) canvas->fillRect(174 - sLen, 88, sLen, 3, C_CYAN);
-
-  canvas->setTextColor(C_GREEN);
-  canvas->setCursor(112, 96);
-  canvas->printf("PWR:%3u%%", tm.r2wdMaxPwmPct);
+  drawTextAA(fb, FONT_MICRO, rx + 7, 83, "STEERING", th.textMuted, ALIGN_LEFT);
+  drawPrintfAA(fb, FONT_MICRO, rx + rw - 6, 83, th.accent, ALIGN_RIGHT, "%+d%%", strPct);
+  drawBipolarBar(fb, rx + 7, 94, rw - 14, 6, strPct / 100.0f, th.gridDim, th.ok, th.accent, th.textMuted);
 
   bool drvTofOk = tm.r2wdLinked && ((tm.r2wdStatusFlags & R2WD_STATUS_TOF_OK) != 0);
-  canvas->setCursor(172, 96);
-  if (!tm.r2wdLinked) {
-    canvas->setTextColor(C_MUTED); canvas->print("TOF: --");
-  } else if (!drvTofOk) {
-    canvas->setTextColor(C_RED);   canvas->print("TOF:OFF");
-  } else if (tm.r2wdMinFrontMm >= R2WD_TOF_INVALID_MM) {
-    canvas->setTextColor(C_GREEN); canvas->print("TOF:CLEAR");
-  } else {
-    canvas->setTextColor(r2wdRangeCol(tm.r2wdMinFrontMm));
-    canvas->printf("TOF:%3dcm", (int)(tm.r2wdMinFrontMm / 10));
-  }
+  drawPrintfAA(fb, FONT_MICRO, rx + 7, 108, th.ok, ALIGN_LEFT, "PWR %u%%", tm.r2wdMaxPwmPct);
+  if (!tm.r2wdLinked) drawTextAA(fb, FONT_MICRO, rx + rw - 6, 108, "TOF --", th.textMuted, ALIGN_RIGHT);
+  else if (!drvTofOk) drawTextAA(fb, FONT_MICRO, rx + rw - 6, 108, "TOF OFF", th.danger, ALIGN_RIGHT);
+  else if (tm.r2wdMinFrontMm >= R2WD_TOF_INVALID_MM) drawTextAA(fb, FONT_MICRO, rx + rw - 6, 108, "TOF CLR", th.ok, ALIGN_RIGHT);
+  else drawPrintfAA(fb, FONT_MICRO, rx + rw - 6, 108, thermalRange565(tm.r2wdMinFrontMm, th), ALIGN_RIGHT, "TOF %dcm", (int)(tm.r2wdMinFrontMm / 10));
 
-  float drvSpdMs = constrain(tm.r2wdLinMms / 1000.0f, -9.99f, 9.99f);
-  canvas->setTextColor(C_CYAN);
-  canvas->setCursor(112, 107);
-  canvas->printf("SPEED:%+5.2f m/s", drvSpdMs);
-  canvas->setTextColor(C_YELLOW);
-  canvas->setCursor(216, 107);
-  canvas->print(tm.ctrlSource == CTRL_AIR_REMOTE ? "AIR" : "JOY");
+  drawPrintfAA(fb, FONT_MICRO, rx + 7, 123, th.accent2, ALIGN_LEFT, "SPD %+5.2f m/s", constrain(tm.r2wdLinMms / 1000.0f, -9.99f, 9.99f));
 
   if (tm.r2wdEStop) {
-    canvas->fillRoundRect(6, 120, 228, 18, 3, 0x4800);
-    canvas->drawRoundRect(6, 120, 228, 18, 3, C_RED);
-    canvas->setTextColor(C_RED); canvas->setCursor(44, 125);
-    canvas->print("E-STOP LATCHED (IO7 CLEAR)");
-  } else if (drvRearWarn) {
-    uint16_t rwCol = (drvRearStop || tm.r2wdRearMm < 250) ? C_RED : C_ORANGE;
-    canvas->fillRoundRect(6, 120, 228, 18, 3, (rwCol == C_RED) ? 0x4800 : 0x4200);
-    canvas->drawRoundRect(6, 120, 228, 18, 3, rwCol);
-    canvas->setTextColor(rwCol == C_RED ? C_RED : C_YELLOW);
-    canvas->setCursor(22, 125);
-    if (drvRearStop) {
-      canvas->printf("REAR US! STOP %dcm (180deg)", (int)(min(tm.r2wdRearMm, (uint16_t)9990) / 10));
-    } else {
-      canvas->printf("REAR US! PROX %dcm (180deg)", (int)(tm.r2wdRearMm / 10));
-    }
-  } else if (drvFrontWarn) {
-    uint16_t fwCol = (tm.r2wdSideLeftMm < 200) ? C_RED : C_ORANGE;
-    canvas->fillRoundRect(6, 120, 228, 18, 3, (fwCol == C_RED) ? 0x4800 : 0x4200);
-    canvas->drawRoundRect(6, 120, 228, 18, 3, fwCol);
-    canvas->setTextColor(fwCol == C_RED ? C_RED : C_YELLOW);
-    canvas->setCursor(22, 125);
-    canvas->printf("FRONT US! LOW OBS %dcm (0deg)", (int)(tm.r2wdSideLeftMm / 10));
-  } else if (tm.ctrlSource == CTRL_AIR_REMOTE) {
-    bool eng = tm.deadmanEngaged;
-    canvas->fillRoundRect(6, 120, 228, 18, 3, eng ? 0x0320 : 0x2940);
-    canvas->drawRoundRect(6, 120, 228, 18, 3, eng ? C_GREEN : C_ORANGE);
-    canvas->setTextColor(eng ? C_GREEN : C_YELLOW);
-    canvas->setCursor(eng ? 66 : 46, 125);
-    canvas->print(eng ? "ENGAGED - DRIVING" : "HOLD [BOOST/IO8] TO DRIVE");
-  } else {
-    canvas->fillRoundRect(6, 120, 228, 18, 3, 0x0240);
-    canvas->drawRoundRect(6, 120, 228, 18, 3, C_CYAN);
-    canvas->setTextColor(C_CYAN);
-    canvas->setCursor((tm.r2wdMode == R2WD_MODE_TABLE || tm.r2wdMode == R2WD_MODE_AUTO_MAP) ? 40 : 32, 125);
-    canvas->print(tm.r2wdMode == R2WD_MODE_AUTO_MAP ? "3D FRONTIER AUTO-MAP"
-                : (tm.r2wdMode == R2WD_MODE_TABLE ? "TABLE CLIFF GUARD AUTO"
-                : (tm.r2wdMode == R2WD_MODE_SEMI_AUTO ? "EYES-CLOSED AUTO ASSIST"
-                : "JOYSTICK LIVE | IO8:BOOST")));
+    drawPill(fb, 26, 118, 188, 22, lerp565(th.danger, th.bg, 150), th.danger, "E-STOP LATCHED  -  HOLD IO8 TO CLEAR", FONT_MICRO, th.text, th.danger);
   }
-
-  canvas->setTextColor(C_MUTED);
-  canvas->setCursor(4, 144);
-  canvas->print("IO7:ESTOP | IO8:DEADMAN | ENC SW:VIEW");
+  drawTextAA(fb, FONT_MICRO, 120, 144, "IO7:E-STOP  |  KNOB:PWM  |  SW:3D RADAR", th.textMuted, ALIGN_CENTER);
 }
 
 void DisplayUI::draw2wdTof3dRays(const RemoteTelemetry &tm, int vx, int vy, int vw, int vh) {
-  canvas->fillRect(vx, vy, vw, vh, 0x0841);
-  canvas->drawRect(vx, vy, vw, vh, C_BORDER);
+  const UiThemePalette &th = uiTheme(tm.uiTheme);
+  uint16_t *fb = canvas->getFramebuffer();
+  if (!fb) return;
+
+  fillRoundRectAA(fb, vx, vy, vw, vh, 6, th.isLight ? rgb565(12, 18, 28) : th.cardBot, th.isLight ? rgb565(18, 26, 40) : th.bg);
+  drawRoundRectAA(fb, vx, vy, vw, vh, 6, th.border, 210);
 
   const float az = tm.r2wdTofAzDeg * DEG_TO_RAD;
   const float el = constrain(tm.r2wdTofElDeg, 5.0f, 60.0f) * DEG_TO_RAD;
   const float ca = cosf(az), sa = sinf(az);
   const float ce = cosf(el), se = sinf(el);
 
-  // Camera view projection in normalized ToF sensor units (1.0 unit ~ 1m, zoomed nicely for 128x118 viewport)
-  const float camDist = 2.65f;
-  const float focal = (float)vw * 1.15f;
-  const float cx0 = (float)vx + (float)vw * 0.48f;
-  const float cy0 = (float)vy + (float)vh * 0.56f;
+  const float camDist = 2.65f, focal = (float)vw * 1.15f;
+  const float cx0 = (float)vx + (float)vw * 0.48f, cy0 = (float)vy + (float)vh * 0.56f;
 
-  auto proj = [&](float wx, float wy, float wz, int &sx, int &sy, float &cz) -> bool {
-    // World: +X forward, +Y left, +Z up; shift scene slightly forward (+0.55m) for centered framing
+  auto proj = [&](float wx, float wy, float wz, float &sx, float &sy, float &cz) -> bool {
     const float sxp = wx - 0.55f;
     const float x1 = sxp * ca + wy * sa;
     const float y1 = -sxp * sa + wy * ca;
@@ -1249,69 +915,53 @@ void DisplayUI::draw2wdTof3dRays(const RemoteTelemetry &tm, int vx, int vy, int 
     const float depth = camDist + rx;
     if (depth < 0.25f) return false;
     cz = depth;
-    sx = (int)lroundf(cx0 - (y1 / depth) * focal);
-    sy = (int)lroundf(cy0 - (rz / depth) * focal);
+    sx = cx0 - (y1 / depth) * focal;
+    sy = cy0 - (rz / depth) * focal;
     return true;
   };
 
-  // Subtle floor perspective reference lines
+  uint16_t floorCol = th.isLight ? rgb565(34, 48, 68) : th.grid;
   for (int i = 0; i <= 4; ++i) {
     const float fx = 0.25f * (float)i + 0.15f;
-    int x0, y0, x1, y1;
-    float d0, d1;
+    float x0, y0, x1, y1, d0, d1;
     if (proj(fx, -0.45f, -0.15f, x0, y0, d0) && proj(fx, 0.45f, -0.15f, x1, y1, d1)) {
-      canvas->drawLine(x0, y0, x1, y1, 0x18E3);
+      drawLineAAClip(fb, x0, y0, x1, y1, vx + 2, vy + 2, vx + vw - 3, vy + vh - 3, floorCol, 120);
     }
   }
   for (int i = -2; i <= 2; ++i) {
     const float fy = 0.20f * (float)i;
-    int x0, y0, x1, y1;
-    float d0, d1;
+    float x0, y0, x1, y1, d0, d1;
     if (proj(0.15f, fy, -0.15f, x0, y0, d0) && proj(1.15f, fy, -0.15f, x1, y1, d1)) {
-      canvas->drawLine(x0, y0, x1, y1, 0x18E3);
+      drawLineAAClip(fb, x0, y0, x1, y1, vx + 2, vy + 2, vx + vw - 3, vy + vh - 3, floorCol, 120);
     }
   }
 
-  // Wireframe VL53L5CX breakout PCB at origin in neon mint (C_GREEN)
   const float pcbHalfW = 0.12f, pcbHalfH = 0.08f, pcbBack = -0.05f, pcbFront = 0.0f;
-  int pSx[8], pSy[8];
+  float pSx[8], pSy[8], pd;
   bool pOk[8];
-  float pd;
   const float corners[8][3] = {
     {pcbBack, -pcbHalfW, -pcbHalfH}, {pcbBack, pcbHalfW, -pcbHalfH},
     {pcbBack, pcbHalfW, pcbHalfH},   {pcbBack, -pcbHalfW, pcbHalfH},
     {pcbFront, -pcbHalfW, -pcbHalfH},{pcbFront, pcbHalfW, -pcbHalfH},
     {pcbFront, pcbHalfW, pcbHalfH},  {pcbFront, -pcbHalfW, pcbHalfH}
   };
-  for (int k = 0; k < 8; ++k) {
-    pOk[k] = proj(corners[k][0], corners[k][1], corners[k][2], pSx[k], pSy[k], pd);
-  }
-  const uint8_t edges[12][2] = {
-    {0,1},{1,2},{2,3},{3,0},{4,5},{5,6},{6,7},{7,4},{0,4},{1,5},{2,6},{3,7}
-  };
+  for (int k = 0; k < 8; ++k) pOk[k] = proj(corners[k][0], corners[k][1], corners[k][2], pSx[k], pSy[k], pd);
+  const uint8_t edges[12][2] = {{0,1},{1,2},{2,3},{3,0},{4,5},{5,6},{6,7},{7,4},{0,4},{1,5},{2,6},{3,7}};
   for (int e = 0; e < 12; ++e) {
     const int a = edges[e][0], b = edges[e][1];
-    if (pOk[a] && pOk[b]) canvas->drawLine(pSx[a], pSy[a], pSx[b], pSy[b], C_GREEN);
+    if (pOk[a] && pOk[b]) drawLineAAClip(fb, pSx[a], pSy[a], pSx[b], pSy[b], vx + 2, vy + 2, vx + vw - 3, vy + vh - 3, th.ok, 210);
   }
 
-  // Emitter optical origin dot
-  int ox = vx + vw / 2, oy = vy + vh / 2;
-  float od = 1.0f;
+  float ox = (float)(vx + vw / 2), oy = (float)(vy + vh / 2), od = 1.0f;
   proj(0.01f, 0.0f, 0.0f, ox, oy, od);
 
   const int dim = (tm.r2wdGridRes == 16) ? 4 : 8;
   const float halfIdx = 0.5f * (float)(dim - 1);
   const float stepRad = (45.0f * DEG_TO_RAD) / (float)dim;
-
-  struct RayDraw {
-    int sx, sy;
-    float depth;
-    uint16_t col;
-  } rays[64];
+  struct RayDraw { float sx, sy, depth; uint16_t col; } rays[64];
   int count = 0;
 
-  const bool tofLive = tm.r2wdLinked && ((tm.r2wdStatusFlags & R2WD_STATUS_TOF_OK) != 0);
-  if (tofLive) {
+  if (tm.r2wdLinked && (tm.r2wdStatusFlags & R2WD_STATUS_TOF_OK)) {
     for (int r = 0; r < dim; ++r) {
       const float tz = tanf((halfIdx - (float)r) * stepRad);
       for (int c = 0; c < dim; ++c) {
@@ -1321,195 +971,104 @@ void DisplayUI::draw2wdTof3dRays(const RemoteTelemetry &tm, int vx, int vy, int 
         if (mm < 40u) continue;
         if (mm > 2000u) mm = 2000u;
         const float ty = tanf((halfIdx - (float)c) * stepRad);
-        const float invN = 1.0f / sqrtf(1.0f + ty * ty + tz * tz);
         const float distM = (float)mm * 0.001f;
-        const float hx = distM * invN;
-        const float hy = distM * ty * invN;
-        const float hz = distM * tz * invN;
-        int ex, ey;
-        float ed;
-        if (!proj(hx, hy, hz, ex, ey, ed)) continue;
-        uint16_t col = 0x1A7F;
-        if (mm < 250u) col = C_RED;
-        else if (mm < 500u) col = C_ORANGE;
-        else if (mm < 800u) col = C_YELLOW;
-        else if (mm < 1200u) col = C_GREEN;
-        else col = C_CYAN;
-        rays[count++] = {ex, ey, ed, col};
+        float ex, ey, ed;
+        if (!proj(distM, distM * ty, distM * tz, ex, ey, ed)) continue;
+        rays[count++] = {ex, ey, ed, thermalRange565(mm, th)};
       }
     }
   }
-
-  // Painter sort back-to-front (largest depth first)
   for (int i = 1; i < count; ++i) {
-    RayDraw key = rays[i];
-    int j = i - 1;
-    while (j >= 0 && rays[j].depth < key.depth) {
-      rays[j + 1] = rays[j];
-      --j;
-    }
-    rays[j + 1] = key;
+    RayDraw k = rays[i]; int j = i - 1;
+    while (j >= 0 && rays[j].depth < k.depth) { rays[j + 1] = rays[j]; --j; }
+    rays[j + 1] = k;
   }
-
   for (int i = 0; i < count; ++i) {
-    const int sx = constrain(rays[i].sx, vx + 1, vx + vw - 2);
-    const int sy = constrain(rays[i].sy, vy + 1, vy + vh - 2);
-    canvas->drawLine(ox, oy, sx, sy, rays[i].col);
-    canvas->fillRect(sx - 1, sy - 1, 3, 3, rays[i].col);
+    float sx = constrain(rays[i].sx, (float)(vx + 3), (float)(vx + vw - 4));
+    float sy = constrain(rays[i].sy, (float)(vy + 3), (float)(vy + vh - 4));
+    drawLineAAClip(fb, ox, oy, sx, sy, vx + 2, vy + 2, vx + vw - 3, vy + vh - 3, rays[i].col, 155);
+    fillCircleAA(fb, sx, sy, 1.8f, rays[i].col, 240);
   }
-  canvas->fillRect(ox - 1, oy - 1, 3, 3, C_YELLOW);
+  fillCircleAA(fb, ox, oy, 2.2f, th.warn);
 }
 
 void DisplayUI::draw2wdRadar(const RemoteTelemetry &tm) {
+  const UiThemePalette &th = uiTheme(tm.uiTheme);
+  uint16_t *fb = canvas->getFramebuffer();
   const int dim = (tm.r2wdGridRes == 16) ? 4 : 8;
   const bool use3d = tm.r2wdTof3dView;
-  drawHeader(tm, use3d ? "VL53L5CX 3D RAY" : "VL53L5CX 8x8");
+  drawHeader(tm, use3d ? "TOF 3D RAY" : "TOF 8x8", 3, 4);
+  if (!fb) return;
 
-  const int vx = 2, vy = 17, vw = 128, vh = 112;
-  const int gx = 4, gy = 18, gSize = 104;
+  const int vx = 4, vy = 20, vw = 128, vh = 112;
+  const int gx = 6, gy = 21, gSize = 104;
   if (use3d) {
     draw2wdTof3dRays(tm, vx, vy, vw, vh);
   } else {
+    drawCard(fb, vx, vy, gSize + 6, gSize + 6, 5, th, false);
     const int cellPx = gSize / dim;
     for (int r = 0; r < dim; r++) {
       for (int c = 0; c < dim; c++) {
         uint8_t c2 = tm.r2wdGrid2cm[r * dim + c];
-        uint16_t col = 0x10A2;
+        uint16_t col = th.gridDim;
         if (tm.r2wdLinked && (tm.r2wdStatusFlags & R2WD_STATUS_TOF_OK) && c2 < 200) {
-          uint16_t mm = (uint16_t)c2 * 20u;
-          if (mm < 250) col = C_RED;
-          else if (mm < 500) col = C_ORANGE;
-          else if (mm < 950) col = C_GREEN;
-          else if (mm < 1800) col = C_CYAN;
-          else col = 0x1A7F;
+          col = thermalRange565((uint16_t)c2 * 20u, th);
         }
-        canvas->fillRect(gx + c * cellPx, gy + r * cellPx, cellPx - 1, cellPx - 1, col);
+        fillRoundRectAA(fb, gx + 1 + c * cellPx, gy + 1 + r * cellPx, cellPx - 2, cellPx - 2, 2, col, lerp565(col, th.bg, 40));
       }
     }
-    canvas->drawRect(gx - 1, gy - 1, gSize + 1, gSize + 1, C_BORDER);
   }
 
-  const int boxX = use3d ? (vx + 16) : (gx + 4);
-  const int boxY = use3d ? (vy + 45) : (gy + 41);
   if (!tm.r2wdLinked) {
-    canvas->fillRect(boxX, boxY, 96, 22, C_BG);
-    canvas->drawRect(boxX, boxY, 96, 22, C_YELLOW);
-    canvas->setTextColor(C_YELLOW); canvas->setCursor(boxX + 6, boxY + 7);
-    canvas->print("WAIT ROVER...");
+    drawPill(fb, vx + 16, vy + 44, 94, 22, th.card, th.warn, "WAIT ROVER...", FONT_MICRO, th.warn, th.warn);
   } else if (!(tm.r2wdStatusFlags & R2WD_STATUS_TOF_OK)) {
-    canvas->fillRect(boxX - 2, boxY, 100, 22, 0x4800);
-    canvas->drawRect(boxX - 2, boxY, 100, 22, C_RED);
-    canvas->setTextColor(C_RED); canvas->setCursor(boxX + 2, boxY + 7);
-    if (tm.r2wdTofDiag & 0x80) canvas->print("TOF INIT 84KB");
-    else if (tm.r2wdTofDiag & 0x40) canvas->print("TOF 0x29 RETRY");
-    else if (tm.r2wdI2cCount == 0) canvas->print("I2C:0 CHK19/23");
-    else canvas->print("NO 0x29 ON I2C");
+    const char *err = (tm.r2wdTofDiag & 0x80) ? "TOF INIT 84KB" : ((tm.r2wdTofDiag & 0x40) ? "TOF RETRY..." : "TOF OFFLINE");
+    drawPill(fb, vx + 12, vy + 44, 104, 22, lerp565(th.danger, th.bg, 180), th.danger, err, FONT_MICRO, th.danger, th.danger);
   }
 
-  // Right Hardware Diagnostics Column
-  const int rx = use3d ? 134 : 112;
-  const bool radTofOk = tm.r2wdLinked && ((tm.r2wdStatusFlags & R2WD_STATUS_TOF_OK) != 0);
-  canvas->setTextSize(1);
-  canvas->setCursor(rx, 18);
-  if (!tm.r2wdLinked) {
-    canvas->setTextColor(C_YELLOW); canvas->print("TOF: WAIT LINK");
-  } else if (radTofOk) {
-    canvas->setTextColor(C_YELLOW); canvas->printf("TOF %dx%d %s", dim, dim, dim == 4 ? "60Hz" : "15Hz");
-  } else {
-    canvas->setTextColor(C_RED);
-    if (tm.r2wdTofDiag & 0x80)      canvas->print("TOF: LOADING..");
-    else if (tm.r2wdTofDiag & 0x40) canvas->print("TOF: START...");
-    else                            canvas->print("TOF: OFFLINE");
-  }
-
-  canvas->setCursor(rx, 30);
-  if (!radTofOk) {
-    canvas->setTextColor(C_MUTED); canvas->print("FRN: --");
-  } else if (tm.r2wdMinFrontMm < R2WD_TOF_INVALID_MM) {
-    canvas->setTextColor(r2wdRangeCol(tm.r2wdMinFrontMm));
-    canvas->printf("FRN:%4umm", tm.r2wdMinFrontMm);
-  } else {
-    canvas->setTextColor(C_GREEN); canvas->print("FRN: CLEAR");
-  }
-
-  char lStr[8], rStr[8];
-  if (!radTofOk || tm.r2wdLeftClearMm >= R2WD_TOF_INVALID_MM) strcpy(lStr, "---");
-  else snprintf(lStr, sizeof lStr, "%3ucm", (unsigned)(tm.r2wdLeftClearMm / 10));
-  if (!radTofOk || tm.r2wdRightClearMm >= R2WD_TOF_INVALID_MM) strcpy(rStr, "---");
-  else snprintf(rStr, sizeof rStr, "%3ucm", (unsigned)(tm.r2wdRightClearMm / 10));
-  canvas->setTextColor(C_CYAN);
-  canvas->setCursor(rx, 42);
-  canvas->printf("L:%-4s R:%-4s", lStr, rStr);
-
-  float radSpdMs = constrain(tm.r2wdLinMms / 1000.0f, -9.99f, 9.99f);
-  canvas->setTextColor(C_CYAN);
-  canvas->setCursor(rx, 54);
-  canvas->printf("SPD:%+4.2fm/s", radSpdMs);
-
-  float radDps = constrain(tm.r2wdAngDps10 / 10.0f, -999.9f, 999.9f);
-  canvas->setTextColor(C_TEXT);
-  canvas->setCursor(rx, 66);
-  canvas->printf("TRN:%+5.1fd/s", radDps);
-
-  canvas->setTextColor(C_GREEN);
-  canvas->setCursor(rx, 78);
-  canvas->printf("ENC:%+4d/%+4d", (int)tm.r2wdEncLeft, (int)tm.r2wdEncRight);
-
-  canvas->setTextColor(C_TEXT);
-  canvas->setCursor(rx, 90);
-  canvas->printf("P:%+3d R:%+3d deg",
-                 (int)lroundf(tm.r2wdPitchCdeg / 100.0f),
-                 (int)lroundf(tm.r2wdRollCdeg / 100.0f));
-
-  bool radImuOk = tm.r2wdLinked && ((tm.r2wdStatusFlags & R2WD_STATUS_IMU_OK) != 0);
-  canvas->setTextColor(radImuOk ? C_GREEN : C_RED);
-  canvas->setCursor(rx, 102);
-  canvas->printf("IMU:%-3s CH:%02u", radImuOk ? "OK" : "OFF", tm.r2wdWifiCh);
-
-  if (use3d) {
-    canvas->setTextColor(C_ORANGE);
-    canvas->setCursor(rx, 114);
-    canvas->printf("AZ:%+4d EL:%2d", (int)lroundf(tm.r2wdTofAzDeg), (int)lroundf(tm.r2wdTofElDeg));
-  }
-
+  // US F/R bars under radar scope
   const bool radFrontUsOk = tm.r2wdLinked && ((tm.r2wdAuxMask & R2WD_AUX_SENS_US_FRONT) != 0);
   const bool radRearOk = tm.r2wdLinked && ((tm.r2wdAuxMask & R2WD_AUX_SENS_US_REAR) != 0);
   const bool radRearStop = tm.r2wdLinked && (((tm.r2wdAuxMask & R2WD_AUX_FLAG_REAR_STOP) != 0) || ((tm.r2wdCliffMask & 0x01) != 0));
-  const int barX = use3d ? vx : gx;
-  const int barY = use3d ? (vy + vh + 3) : (gy + gSize + 5);
-  const int barW = use3d ? 62 : 50;
+  int barY = use3d ? (vy + vh + 4) : (gy + gSize + 9);
+  int barW = use3d ? 58 : 49;
   if (radFrontUsOk || radRearOk) {
-    uint16_t radFrontCol = radFrontUsOk ? r2wdRangeCol(tm.r2wdSideLeftMm) : C_MUTED;
-    int radFrontBar = radFrontUsOk ? ((tm.r2wdSideLeftMm < R2WD_TOF_INVALID_MM) ? constrain((int)tm.r2wdSideLeftMm, 40, 1500) : 1500) : 0;
-    uint16_t radRearCol = radRearOk ? (radRearStop ? C_RED : r2wdRangeCol(tm.r2wdRearMm)) : C_MUTED;
-    int radRearBar = radRearOk ? (radRearStop ? 40 : ((tm.r2wdRearMm < R2WD_TOF_INVALID_MM) ? constrain((int)tm.r2wdRearMm, 40, 1500) : 1500)) : 0;
-    bar(barX, barY, barW, 8, radFrontBar, 1500, radFrontCol);
-    bar(barX + barW + 4, barY, barW, 8, radRearBar, 1500, radRearCol);
+    float fFr = radFrontUsOk ? ((tm.r2wdSideLeftMm < R2WD_TOF_INVALID_MM) ? constrain((float)tm.r2wdSideLeftMm / 1500.0f, 0.04f, 1.0f) : 1.0f) : 0.0f;
+    float rFr = radRearOk ? (radRearStop ? 0.04f : ((tm.r2wdRearMm < R2WD_TOF_INVALID_MM) ? constrain((float)tm.r2wdRearMm / 1500.0f, 0.04f, 1.0f) : 1.0f)) : 0.0f;
+    drawCapsuleBar(fb, vx, barY, barW, 6, fFr, th.gridDim, radFrontUsOk ? thermalRange565(tm.r2wdSideLeftMm, th) : th.textMuted);
+    drawCapsuleBar(fb, vx + barW + 6, barY, barW, 6, rFr, th.gridDim, radRearOk ? (radRearStop ? th.danger : thermalRange565(tm.r2wdRearMm, th)) : th.textMuted);
   }
 
-  canvas->setCursor(rx, 128);
-  if (!tm.r2wdLinked) {
-    canvas->setTextColor(C_MUTED);
-    canvas->print("F:--   R:--");
+  // Right Hardware Diagnostics Card
+  const int rx = use3d ? 136 : 118, rw = 236 - rx;
+  drawCard(fb, rx, 20, rw, 122, 5, th, false);
+  const bool radTofOk = tm.r2wdLinked && ((tm.r2wdStatusFlags & R2WD_STATUS_TOF_OK) != 0);
+  if (!tm.r2wdLinked) drawTextAA(fb, FONT_MICRO, rx + 6, 24, "TOF WAIT LINK", th.warn, ALIGN_LEFT);
+  else if (radTofOk) drawPrintfAA(fb, FONT_MICRO, rx + 6, 24, th.accent, ALIGN_LEFT, "TOF %dx%d %s", dim, dim, dim == 4 ? "60Hz" : "15Hz");
+  else drawTextAA(fb, FONT_MICRO, rx + 6, 24, "TOF OFFLINE", th.danger, ALIGN_LEFT);
+
+  if (!radTofOk) drawTextAA(fb, FONT_UI, rx + 6, 36, "FRN  --", th.textMuted, ALIGN_LEFT);
+  else if (tm.r2wdMinFrontMm < R2WD_TOF_INVALID_MM) drawPrintfAA(fb, FONT_UI, rx + 6, 36, thermalRange565(tm.r2wdMinFrontMm, th), ALIGN_LEFT, "FRN %4umm", tm.r2wdMinFrontMm);
+  else drawTextAA(fb, FONT_UI, rx + 6, 36, "FRN CLEAR", th.ok, ALIGN_LEFT);
+
+  char lStr[8], rStr[8];
+  if (!radTofOk || tm.r2wdLeftClearMm >= R2WD_TOF_INVALID_MM) strcpy(lStr, "---"); else snprintf(lStr, sizeof lStr, "%ucm", (unsigned)(tm.r2wdLeftClearMm / 10));
+  if (!radTofOk || tm.r2wdRightClearMm >= R2WD_TOF_INVALID_MM) strcpy(rStr, "---"); else snprintf(rStr, sizeof rStr, "%ucm", (unsigned)(tm.r2wdRightClearMm / 10));
+  drawPrintfAA(fb, FONT_MICRO, rx + 6, 51, th.textSub, ALIGN_LEFT, "L:%s  R:%s", lStr, rStr);
+  drawPrintfAA(fb, FONT_MICRO, rx + 6, 63, th.accent2, ALIGN_LEFT, "SPD %+4.2fm/s", constrain(tm.r2wdLinMms / 1000.0f, -9.99f, 9.99f));
+  drawPrintfAA(fb, FONT_MICRO, rx + 6, 75, th.textSub, ALIGN_LEFT, "TRN %+5.1f d/s", constrain(tm.r2wdAngDps10 / 10.0f, -999.9f, 999.9f));
+  drawPrintfAA(fb, FONT_MICRO, rx + 6, 87, th.ok, ALIGN_LEFT, "ENC %+d / %+d", (int)tm.r2wdEncLeft, (int)tm.r2wdEncRight);
+  drawPrintfAA(fb, FONT_MICRO, rx + 6, 99, th.text, ALIGN_LEFT, "P:%+3d\x7F R:%+3d\x7F", (int)lroundf(tm.r2wdPitchCdeg / 100.0f), (int)lroundf(tm.r2wdRollCdeg / 100.0f));
+  bool imuOk = tm.r2wdLinked && ((tm.r2wdStatusFlags & R2WD_STATUS_IMU_OK) != 0);
+  drawPrintfAA(fb, FONT_MICRO, rx + 6, 111, imuOk ? th.ok : th.danger, ALIGN_LEFT, "IMU:%s  CH:%02u", imuOk ? "OK" : "OFF", tm.r2wdWifiCh);
+  if (use3d) {
+    drawPrintfAA(fb, FONT_MICRO, rx + 6, 123, th.warn, ALIGN_LEFT, "AZ:%+3d EL:%2d", (int)lroundf(tm.r2wdTofAzDeg), (int)lroundf(tm.r2wdTofElDeg));
   } else {
-    uint16_t fUsCol = radFrontUsOk ? r2wdRangeCol(tm.r2wdSideLeftMm) : C_MUTED;
-    canvas->setTextColor(fUsCol);
-    if (!radFrontUsOk) canvas->print("F:N/A");
-    else if (tm.r2wdSideLeftMm < R2WD_TOF_INVALID_MM) canvas->printf("F:%3dcm", (int)(tm.r2wdSideLeftMm / 10));
-    else canvas->print("F:CLR");
-
-    uint16_t rUsCol = radRearOk ? (radRearStop ? C_RED : r2wdRangeCol(tm.r2wdRearMm)) : C_MUTED;
-    canvas->setCursor(rx + 52, 128);
-    canvas->setTextColor(rUsCol);
-    if (!radRearOk) canvas->print("R:N/A");
-    else if (radRearStop) canvas->print("R:STP");
-    else if (tm.r2wdRearMm < R2WD_TOF_INVALID_MM) canvas->printf("R:%3dcm", (int)(tm.r2wdRearMm / 10));
-    else canvas->print("R:CLR");
+    drawPrintfAA(fb, FONT_MICRO, rx + 6, 123, th.textSub, ALIGN_LEFT, "F:%s R:%s",
+                 radFrontUsOk && tm.r2wdSideLeftMm < R2WD_TOF_INVALID_MM ? "US" : "CLR",
+                 radRearOk && tm.r2wdRearMm < R2WD_TOF_INVALID_MM ? "US" : "CLR");
   }
-
-  canvas->setTextColor(C_MUTED);
-  canvas->setCursor(4, 144);
-  canvas->print(use3d ? "IO7+KNOB:ORB | IO7+SW:8x8" : "IO7+SW:3D RAY | SW:VIEW");
+  drawTextAA(fb, FONT_MICRO, 120, 144, use3d ? "IO7+KNOB:ORBIT  |  IO7+SW:8x8 GRID" : "IO7+SW:3D RAYS  |  SW:SLAM MAP", th.textMuted, ALIGN_CENTER);
 }
 
 int DisplayUI::getVisibleMenuList(const RemoteTelemetry &tm, int outVis[]) const {
@@ -1517,7 +1076,8 @@ int DisplayUI::getVisibleMenuList(const RemoteTelemetry &tm, int outVis[]) const
   auto push = [&](int idx) {
     if (n < MENU_ITEM_COUNT) outVis[n++] = idx;
   };
-  push(0); // Target Device
+  push(0);  // Target Device
+  push(44); // UI Theme (prominent right under Target Device!)
   if (tm.devMode == DEV_ROVER2WD) {
     const int k2wd[] = {33, 43, 34, 38, 39, 40, 35, 36, 37, 13};
     for (int k : k2wd) push(k);
@@ -1566,7 +1126,9 @@ void DisplayUI::menuPrev(const RemoteTelemetry &tm) {
 }
 
 void DisplayUI::drawMenu(const RemoteTelemetry &tm) {
-  const int rows = 6, rowH = 23, top = 18;
+  const UiThemePalette &th = uiTheme(tm.uiTheme);
+  uint16_t *fb = canvas->getFramebuffer();
+  const int rows = 5, rowH = 26, top = 21;
   int vis[MENU_ITEM_COUNT];
   int nVis = getVisibleMenuList(tm, vis);
   int pos = 0;
@@ -1574,160 +1136,155 @@ void DisplayUI::drawMenu(const RemoteTelemetry &tm) {
     if (vis[k] == menuIndex) { pos = k; break; }
   }
   char mTitle[20];
-  snprintf(mTitle, sizeof(mTitle), "%s %d/%d",
-           (tm.devMode == DEV_ROVER2WD) ? "2WD" : (tm.devMode == DEV_ROVER ? "MEC" : "ARM"),
-           pos + 1, nVis);
+  snprintf(mTitle, sizeof(mTitle), "CFG %d/%d", pos + 1, nVis);
   drawHeader(tm, mTitle);
+  if (!fb) return;
+
   int first = constrain(pos - rows / 2, 0, max(0, nVis - rows));
   for (int r = 0; r < rows && (first + r) < nVis; r++) {
     int i = vis[first + r], y = top + r * rowH;
     bool sel = (i == menuIndex);
-    canvas->fillRoundRect(4, y, 229, rowH - 3, 4, sel ? C_CARD : C_BG);
-    if (sel) canvas->drawRoundRect(4, y, 229, rowH - 3, 4, C_GREEN);
-    canvas->setTextSize(1);
-    canvas->setTextColor(sel ? C_GREEN : C_TEXT);
-    canvas->setCursor(10, y + 7); canvas->print(MENU_ITEMS[i]);
-    canvas->setCursor(144, y + 7);
+    drawCard(fb, 4, y, 226, rowH - 3, 5, th, sel, sel ? th.accent : 0);
+    drawTextAA(fb, FONT_UI, 13, y + 6, MENU_ITEMS[i], sel ? th.text : th.textSub, ALIGN_LEFT);
+
+    const int rx = 224;
     switch (i) {
-      case 0: canvas->setTextColor(C_YELLOW); canvas->print(DEV_NAMES[tm.devMode % DEV_COUNT]); break;
-      case 1: canvas->setTextColor(C_CYAN); canvas->print(ARM_CTRL_NAMES[tm.armCtrlMode % 4]); break;
-      case 2: canvas->setTextColor(C_GREEN); canvas->print(ARM_JOINT_NAMES[tm.armActiveJoint % 6]); break;
-      case 3: canvas->setTextColor(C_YELLOW); canvas->print(ARM_PRESET_NAMES[tm.armPresetIdx % 7]); break;
-      case 4: canvas->setTextColor(C_CYAN); canvas->print(ARM_CAL_REF_NAMES[tm.armCalRefIdx % 5]); break;
+      case 0: drawTextAA(fb, FONT_BOLD, rx, y + 5, DEV_NAMES[tm.devMode % DEV_COUNT], th.accent, ALIGN_RIGHT); break;
+      case 1: drawTextAA(fb, FONT_UI, rx, y + 6, ARM_CTRL_NAMES[tm.armCtrlMode % 4], th.accent, ALIGN_RIGHT); break;
+      case 2: drawTextAA(fb, FONT_UI, rx, y + 6, ARM_JOINT_NAMES[tm.armActiveJoint % 6], th.ok, ALIGN_RIGHT); break;
+      case 3: drawTextAA(fb, FONT_UI, rx, y + 6, ARM_PRESET_NAMES[tm.armPresetIdx % 7], th.warn, ALIGN_RIGHT); break;
+      case 4: drawTextAA(fb, FONT_UI, rx, y + 6, ARM_CAL_REF_NAMES[tm.armCalRefIdx % 5], th.accent, ALIGN_RIGHT); break;
       case 5: {
         uint8_t aj = tm.armActiveJoint % 6;
-        if (aj == 5 && tm.armClawMode != 0) {
-          canvas->setTextColor(C_ORANGE);
-          canvas->printf("Stop %d\xE6s", 1500 + tm.armTrimUs[5]);
-        } else {
-          canvas->setTextColor(C_GREEN);
-          canvas->printf("J%d %+d\xE6s", aj + 1, tm.armTrimUs[aj]);
-        }
+        if (aj == 5 && tm.armClawMode != 0) drawPrintfAA(fb, FONT_UI, rx, y + 6, th.warn, ALIGN_RIGHT, "Stop %dus", 1500 + tm.armTrimUs[5]);
+        else drawPrintfAA(fb, FONT_UI, rx, y + 6, th.ok, ALIGN_RIGHT, "J%d %+dus", aj + 1, tm.armTrimUs[aj]);
         break;
       }
-      case 6: canvas->setTextColor(C_ORANGE); canvas->print(ARM_CLAW_MODE_NAMES[tm.armClawMode % 3]); break;
-      case 7: canvas->setTextColor(C_CYAN); canvas->printf("%dms", tm.armClawStrokeMs); break;
-      case 8: canvas->setTextColor(C_YELLOW); canvas->print("L:Opn R:Cls C:0"); break;
-      case 9: canvas->setTextColor(C_YELLOW); canvas->print(MODE_NAMES_REMOTE[tm.roverMode % MODE_COUNT]); break;
-      case 10: canvas->setTextColor(tm.semiAuto ? C_GREEN : C_MUTED); canvas->print(tm.semiAuto ? "ON (TANK)" : "OFF"); break;
-      case 11: canvas->setTextColor(C_GREEN); canvas->printf("%d%%", tm.autoSpeed); break;
-      case 12: canvas->setTextColor(tm.crashProtect ? C_GREEN : C_RED); canvas->print(tm.crashProtect ? "ON (ALL)" : "OFF"); break;
-      case 13: canvas->setTextColor(C_CYAN); canvas->print(tm.ctrlSource == CTRL_JOYSTICK ? "Joystick" : "Air tilt"); break;
-      case 14: canvas->setTextColor(C_GREEN); canvas->print(AIR_AXIS_NAMES[tm.airAxis % 6]); break;
-      case 15: canvas->setTextColor(C_GREEN); canvas->printf("%d%%", tm.speedLimit); break;
-      case 16: canvas->setTextColor(C_CYAN); canvas->printf("%d%%", tm.deadzonePct); break;
+      case 6: drawTextAA(fb, FONT_UI, rx, y + 6, ARM_CLAW_MODE_NAMES[tm.armClawMode % 3], th.warn, ALIGN_RIGHT); break;
+      case 7: drawPrintfAA(fb, FONT_UI, rx, y + 6, th.accent, ALIGN_RIGHT, "%dms", tm.armClawStrokeMs); break;
+      case 8: drawTextAA(fb, FONT_MICRO, rx, y + 7, "L:Opn R:Cls C:0", th.warn, ALIGN_RIGHT); break;
+      case 9: drawTextAA(fb, FONT_UI, rx, y + 6, MODE_NAMES_REMOTE[tm.roverMode % MODE_COUNT], th.warn, ALIGN_RIGHT); break;
+      case 10: drawTextAA(fb, FONT_UI, rx, y + 6, tm.semiAuto ? "ON (TANK)" : "OFF", tm.semiAuto ? th.ok : th.textMuted, ALIGN_RIGHT); break;
+      case 11: drawPrintfAA(fb, FONT_UI, rx, y + 6, th.ok, ALIGN_RIGHT, "%d%%", tm.autoSpeed); break;
+      case 12: drawTextAA(fb, FONT_UI, rx, y + 6, tm.crashProtect ? "ON (ALL)" : "OFF", tm.crashProtect ? th.ok : th.danger, ALIGN_RIGHT); break;
+      case 13: drawTextAA(fb, FONT_UI, rx, y + 6, tm.ctrlSource == CTRL_JOYSTICK ? "Joystick" : "Air Tilt", th.accent, ALIGN_RIGHT); break;
+      case 14: drawTextAA(fb, FONT_UI, rx, y + 6, AIR_AXIS_NAMES[tm.airAxis % 6], th.ok, ALIGN_RIGHT); break;
+      case 15:
+        drawPrintfAA(fb, FONT_UI, rx - 46, y + 6, th.ok, ALIGN_RIGHT, "%d%%", tm.speedLimit);
+        drawCapsuleBar(fb, rx - 42, y + 9, 42, 5, tm.speedLimit / 100.0f, th.gridDim, th.ok);
+        break;
+      case 16: drawPrintfAA(fb, FONT_UI, rx, y + 6, th.accent, ALIGN_RIGHT, "%d%%", tm.deadzonePct); break;
       case 17: {
-        const char *expStr = "Linear";
-        if (tm.expoPct >= 80) expStr = "Precise";
-        else if (tm.expoPct >= 50) expStr = "Sport";
-        else if (tm.expoPct >= 20) expStr = "Mild";
-        canvas->setTextColor(C_YELLOW); canvas->printf("%s (%d%%)", expStr, tm.expoPct);
+        const char *expStr = (tm.expoPct >= 80) ? "Precise" : (tm.expoPct >= 50 ? "Sport" : (tm.expoPct >= 20 ? "Mild" : "Linear"));
+        drawPrintfAA(fb, FONT_UI, rx, y + 6, th.warn, ALIGN_RIGHT, "%s %d%%", expStr, tm.expoPct);
         break;
       }
-      case 18: canvas->setTextColor(tm.trimFwd == 0 ? C_MUTED : C_CYAN); canvas->printf("%+d%%", tm.trimFwd); break;
-      case 19: canvas->setTextColor(tm.trimStrafe == 0 ? C_MUTED : C_CYAN); canvas->printf("%+d%%", tm.trimStrafe); break;
-      case 20: canvas->setTextColor(tm.trimYaw == 0 ? C_MUTED : C_CYAN); canvas->printf("%+d%%", tm.trimYaw); break;
-      case 21: canvas->setTextColor(C_GREEN); canvas->printf("%d / 10", tm.gyroSmoothing); break;
-      case 22: canvas->setTextColor(C_GREEN); canvas->printf("%d%%", tm.brightness); break;
-      case 23: canvas->setTextColor(tm.hapticsOn ? C_GREEN : C_RED); canvas->print(tm.hapticsOn ? "ON" : "OFF"); break;
-      case 24: canvas->setTextColor(tm.hapticStrength == 0 ? C_RED : C_GREEN); canvas->printf("%d%%", tm.hapticStrength); break;
+      case 18: drawPrintfAA(fb, FONT_UI, rx, y + 6, tm.trimFwd ? th.accent : th.textMuted, ALIGN_RIGHT, "%+d%%", tm.trimFwd); break;
+      case 19: drawPrintfAA(fb, FONT_UI, rx, y + 6, tm.trimStrafe ? th.accent : th.textMuted, ALIGN_RIGHT, "%+d%%", tm.trimStrafe); break;
+      case 20: drawPrintfAA(fb, FONT_UI, rx, y + 6, tm.trimYaw ? th.accent : th.textMuted, ALIGN_RIGHT, "%+d%%", tm.trimYaw); break;
+      case 21: drawPrintfAA(fb, FONT_UI, rx, y + 6, th.ok, ALIGN_RIGHT, "%d / 10", tm.gyroSmoothing); break;
+      case 22:
+        drawPrintfAA(fb, FONT_UI, rx - 46, y + 6, th.accent, ALIGN_RIGHT, "%d%%", tm.brightness);
+        drawCapsuleBar(fb, rx - 42, y + 9, 42, 5, tm.brightness / 100.0f, th.gridDim, th.accent);
+        break;
+      case 23: drawTextAA(fb, FONT_UI, rx, y + 6, tm.hapticsOn ? "ON" : "OFF", tm.hapticsOn ? th.ok : th.danger, ALIGN_RIGHT); break;
+      case 24: drawPrintfAA(fb, FONT_UI, rx, y + 6, tm.hapticStrength ? th.ok : th.danger, ALIGN_RIGHT, "%d%%", tm.hapticStrength); break;
       case 25: {
         const char *mNames[3] = {"Jog", "3Way", "Cont"};
-        canvas->setTextColor(C_CYAN);
-        canvas->printf("%s C%uD%u", mNames[tm.encMode % 3], tm.encRawClk ? 1u : 0u, tm.encRawDt ? 1u : 0u);
+        drawPrintfAA(fb, FONT_UI, rx, y + 6, th.accent, ALIGN_RIGHT, "%s C%uD%u", mNames[tm.encMode % 3], tm.encRawClk ? 1u : 0u, tm.encRawDt ? 1u : 0u);
         break;
       }
       case 26: {
-        const char *repNames[4] = {"OFF", "Normal", "Fast", "Slow"};
-        canvas->setTextColor(tm.encRepeat ? C_GREEN : C_MUTED);
-        canvas->print(repNames[tm.encRepeat % 4]);
+        const char *repNames[4] = {"OFF", "Norm", "Fast", "Slow"};
+        drawTextAA(fb, FONT_UI, rx, y + 6, repNames[tm.encRepeat % 4], tm.encRepeat ? th.ok : th.textMuted, ALIGN_RIGHT);
         break;
       }
       case 27: {
-        const char *pinNames[3] = {"Auto", "IO10(ALT)", "IO17(Std)"};
-        canvas->setTextColor(C_YELLOW);
-        canvas->print(pinNames[tm.encDtPin % 3]);
+        const char *pinNames[3] = {"Auto", "IO10", "IO17"};
+        drawTextAA(fb, FONT_UI, rx, y + 6, pinNames[tm.encDtPin % 3], th.warn, ALIGN_RIGHT);
         break;
       }
       case 28: {
-        const char *sensNames[3] = {"High (1st)", "Norm (2st)", "Low (4st)"};
-        canvas->setTextColor(C_CYAN); canvas->print(sensNames[tm.encSens % 3]);
+        const char *sensNames[3] = {"High", "Norm", "Low"};
+        drawTextAA(fb, FONT_UI, rx, y + 6, sensNames[tm.encSens % 3], th.accent, ALIGN_RIGHT);
         break;
       }
-      case 29: canvas->setTextColor(C_MUTED); canvas->print("click"); break;
-      case 30: canvas->setTextColor(C_MUTED); canvas->print("click"); break;
-      case 31: canvas->setTextColor(tm.calFlags & CAL_LEVEL_OK ? C_GREEN : C_MUTED); canvas->print(tm.calFlags & CAL_LEVEL_OK ? "done" : "click"); break;
-      case 32: canvas->setTextColor(C_MUTED); canvas->print("click"); break;
-      case 33: canvas->setTextColor(C_YELLOW); canvas->print(r2wdModeLabel(tm.r2wdMode)); break;
+      case 29: case 30: case 32: drawTextAA(fb, FONT_MICRO, rx, y + 7, "CLICK TO RUN", th.accent, ALIGN_RIGHT); break;
+      case 31: drawTextAA(fb, FONT_UI, rx, y + 6, (tm.calFlags & CAL_LEVEL_OK) ? "DONE" : "CLICK", (tm.calFlags & CAL_LEVEL_OK) ? th.ok : th.textMuted, ALIGN_RIGHT); break;
+      case 33: drawTextAA(fb, FONT_BOLD, rx, y + 5, r2wdModeLabel(tm.r2wdMode), th.warn, ALIGN_RIGHT); break;
       case 34: {
-        uint16_t pwmCol = (tm.r2wdMaxPwmPct > 85) ? C_ORANGE : C_GREEN;
-        canvas->setTextColor(pwmCol);
-        canvas->printf("%2u%%%s", tm.r2wdMaxPwmPct, (tm.r2wdMaxPwmPct > 85) ? "!" : "");
-        bar(172, y + 6, 56, 8, tm.r2wdMaxPwmPct, 95, pwmCol);
+        uint16_t pwmCol = (tm.r2wdMaxPwmPct > 85) ? th.warn : th.ok;
+        drawPrintfAA(fb, FONT_UI, rx - 46, y + 6, pwmCol, ALIGN_RIGHT, "%2u%%", tm.r2wdMaxPwmPct);
+        drawCapsuleBar(fb, rx - 42, y + 9, 42, 5, (float)tm.r2wdMaxPwmPct / 95.0f, th.gridDim, pwmCol);
         break;
       }
-      case 35: canvas->setTextColor(C_CYAN); canvas->print("trigger"); break;
-      case 36: canvas->setTextColor(tm.r2wdReturnHome ? C_ORANGE : C_MUTED); canvas->print(tm.r2wdReturnHome ? "ACTIVE" : "OFF"); break;
-      case 37: canvas->setTextColor(tm.r2wdUseMag ? C_GREEN : C_RED); canvas->print(tm.r2wdUseMag ? "ON" : "OFF"); break;
-      case 38: canvas->setTextColor(tm.r2wdInvLeft ? C_YELLOW : C_MUTED); canvas->print(tm.r2wdInvLeft ? "INVERTED" : "NORMAL"); break;
-      case 39: canvas->setTextColor(tm.r2wdInvRight ? C_YELLOW : C_MUTED); canvas->print(tm.r2wdInvRight ? "INVERTED" : "NORMAL"); break;
-      case 40: canvas->setTextColor(tm.r2wdRearGuard ? C_GREEN : C_RED); canvas->print(tm.r2wdRearGuard ? "ON" : "OFF"); break;
-      case 41: canvas->setTextColor(C_GREEN); canvas->print("SAVE NVS"); break;
-      case 42: canvas->setTextColor(C_MUTED); canvas->print("close"); break;
-      case 43: canvas->setTextColor(C_CYAN); canvas->print(tm.r2wdTof3dView ? "3D 64-RAY" : "8x8 GRID"); break;
+      case 35: drawTextAA(fb, FONT_MICRO, rx, y + 7, "TRIGGER", th.accent, ALIGN_RIGHT); break;
+      case 36: drawTextAA(fb, FONT_UI, rx, y + 6, tm.r2wdReturnHome ? "ACTIVE" : "OFF", tm.r2wdReturnHome ? th.warn : th.textMuted, ALIGN_RIGHT); break;
+      case 37: drawTextAA(fb, FONT_UI, rx, y + 6, tm.r2wdUseMag ? "ON" : "OFF", tm.r2wdUseMag ? th.ok : th.danger, ALIGN_RIGHT); break;
+      case 38: drawTextAA(fb, FONT_UI, rx, y + 6, tm.r2wdInvLeft ? "INVERT" : "NORM", tm.r2wdInvLeft ? th.warn : th.textMuted, ALIGN_RIGHT); break;
+      case 39: drawTextAA(fb, FONT_UI, rx, y + 6, tm.r2wdInvRight ? "INVERT" : "NORM", tm.r2wdInvRight ? th.warn : th.textMuted, ALIGN_RIGHT); break;
+      case 40: drawTextAA(fb, FONT_UI, rx, y + 6, tm.r2wdRearGuard ? "ON" : "OFF", tm.r2wdRearGuard ? th.ok : th.danger, ALIGN_RIGHT); break;
+      case 41: drawTextAA(fb, FONT_BOLD, rx, y + 5, "SAVE NVS", th.ok, ALIGN_RIGHT); break;
+      case 42: drawTextAA(fb, FONT_UI, rx, y + 6, "EXIT", th.textMuted, ALIGN_RIGHT); break;
+      case 43: drawTextAA(fb, FONT_UI, rx, y + 6, tm.r2wdTof3dView ? "3D 64-RAY" : "8x8 GRID", th.accent, ALIGN_RIGHT); break;
+      case 44: {
+        // Theme selector name + 3 crisp rounded palette swatches
+        drawTextAA(fb, FONT_BOLD, rx - 30, y + 5, th.name, th.accent, ALIGN_RIGHT);
+        for (int s = 0; s < 3; ++s) {
+          int sx = rx - 24 + s * 9;
+          fillRoundRectAA(fb, sx, y + 6, 7, 11, 2, th.swatch[s], th.swatch[s]);
+          drawRoundRectAA(fb, sx, y + 6, 7, 11, 2, th.borderHi, 200);
+        }
+        break;
+      }
       default: break;
     }
   }
+
   if (nVis > rows) {
-    int barH = rows * rowH - 3;
-    int thumbH = max(12, barH * rows / nVis);
+    int barH = rows * rowH - 4;
+    int thumbH = max(14, barH * rows / nVis);
     int thumbY = top + (barH - thumbH) * first / (nVis - rows);
-    canvas->drawFastVLine(236, top, barH, C_BORDER);
-    canvas->fillRect(235, thumbY, 3, thumbH, C_CYAN);
+    fillRoundRectAA(fb, 234, top, 3, barH, 1, th.gridDim, th.gridDim);
+    fillRoundRectAA(fb, 234, thumbY, 3, thumbH, 1, th.accent, th.accent2);
   }
 }
 
 void DisplayUI::drawStrip(const RemoteTelemetry &tm) {
-  static bool stripInited = false;
-  static uint8_t lastStripDevMode = 255;
-  if (!stripInited || lastStripDevMode != tm.devMode) {
-    tft->fillRect(0, STRIP_Y, 240, 240 - STRIP_Y, 0x0000);
-    uint16_t divCol = (tm.devMode == DEV_ARM) ? 0xFD20 : (tm.devMode == DEV_ROVER2WD ? 0x07FF : 0x07E0);
-    tft->drawFastHLine(0, STRIP_Y - 1, 240, divCol);
-    stripInited = true;
-    lastStripDevMode = tm.devMode;
-    strcpy(stripLast[0], ""); strcpy(stripLast[1], ""); strcpy(stripLast[2], "");
-  }
+  uint16_t *fb = canvas ? canvas->getFramebuffer() : nullptr;
+  if (!fb || canvas->height() < LCD_HEIGHT) return;
+  const UiThemePalette &th = uiTheme(tm.uiTheme);
 
-  char buf[3][24];
+  drawHLine(fb, 0, STRIP_Y, FB_W, th.stripDiv, 255);
+  fillRectVGrad(fb, 0, STRIP_Y + 1, FB_W, FB_H - STRIP_Y - 1, th.stripBg, th.bg);
+
+  char buf[3][28];
+  uint16_t rowCols[3] = {th.text, th.text, th.accent2};
+  uint16_t railCols[3] = {th.accent, th.border, th.accent2};
+
   if (tm.devMode == DEV_ARM) {
-    // 6-DOF Robotic Arm Telemetry Strip
     snprintf(buf[0], sizeof buf[0], "TCP X%+.0f Y%+.0f", tm.armTcpMm[0], tm.armTcpMm[1]);
-    const char *stWord = "HOLDING";
-    if (tm.isEStop) stWord = "E-STOP";
-    else if (tm.armGripStalled) stWord = "STALL";
-    else if (tm.armState == 1) stWord = "MOVING";
+    const char *stWord = tm.isEStop ? "E-STOP" : (tm.armGripStalled ? "STALL" : (tm.armState == 1 ? "MOVING" : "HOLDING"));
     int gripPct = (int)(tm.armJointsDeg[5] * 100.0f / 80.0f);
     snprintf(buf[1], sizeof buf[1], "Z%+.0f  %-7s", tm.armTcpMm[2], stWord);
-    snprintf(buf[2], sizeof buf[2], "CLW %2d%% BAT %.1fV", gripPct, tm.vbat);
+    snprintf(buf[2], sizeof buf[2], "CLAW %2d%%  BAT %.1fV", gripPct, tm.vbat);
+    rowCols[1] = tm.isEStop ? th.danger : (tm.armGripStalled ? th.warn : th.ok);
+    railCols[0] = th.warn; railCols[1] = rowCols[1]; railCols[2] = th.accent;
   } else if (tm.devMode == DEV_ROVER2WD) {
     const char *stStr = tm.r2wdEStop
                             ? "E-STOP"
-                            : ((tm.r2wdStatusFlags & R2WD_STATUS_360_SPIN_ACTIVE)
-                                   ? "360SCAN"
-                                   : r2wdModeLabel(tm.r2wdMode));
+                            : ((tm.r2wdStatusFlags & R2WD_STATUS_360_SPIN_ACTIVE) ? "360SCAN" : r2wdModeLabel(tm.r2wdMode));
     const bool tofOk = (tm.r2wdStatusFlags & R2WD_STATUS_TOF_OK) != 0;
     const char *inTag = (tm.ctrlSource == CTRL_AIR_REMOTE) ? "AIR" : "JOY";
     if (!tm.r2wdLinked) {
-      snprintf(buf[0], sizeof buf[0], "2WD WAIT ROVER..");
-      snprintf(buf[1], sizeof buf[1], "CH%02u PWR:%3u%% %s", tm.r2wdWifiCh, tm.r2wdMaxPwmPct, inTag);
-      snprintf(buf[2], sizeof buf[2], "MODE: %-8s", stStr);
+      snprintf(buf[0], sizeof buf[0], "2WD WAIT  CH%02u", tm.r2wdWifiCh);
+      snprintf(buf[1], sizeof buf[1], "MODE: %-10s", stStr);
+      snprintf(buf[2], sizeof buf[2], "PWR:%3u%%  IN:%s", tm.r2wdMaxPwmPct, inTag);
+      rowCols[0] = th.warn; railCols[0] = th.warn;
+      rowCols[1] = th.textSub; railCols[1] = th.border;
+      rowCols[2] = th.accent; railCols[2] = th.accent;
     } else {
-      if (tm.r2wdEStop) {
-        snprintf(buf[0], sizeof buf[0], "E-STOP!     CH%02u", tm.r2wdWifiCh);
-      } else {
-        snprintf(buf[0], sizeof buf[0], "%-8s OK CH%02u", stStr, tm.r2wdWifiCh);
-      }
+      snprintf(buf[0], sizeof buf[0], "%-9s  CH%02u OK", tm.r2wdEStop ? "E-STOP!" : stStr, tm.r2wdWifiCh);
       int hdg = ((int)lroundf(tm.r2wdYawCdeg / 100.0f) % 360 + 360) % 360;
       const bool sHasFrontUs = (tm.r2wdAuxMask & R2WD_AUX_SENS_US_FRONT) != 0;
       const bool sHasRear = (tm.r2wdAuxMask & R2WD_AUX_SENS_US_REAR) != 0;
@@ -1735,97 +1292,75 @@ void DisplayUI::drawStrip(const RemoteTelemetry &tm) {
       const bool sFrontDanger = sHasFrontUs && (tm.r2wdSideLeftMm < 200 || (tm.r2wdSideLeftMm < 350 && tm.r2wdCmdThrPm > 120));
       const bool sRearDanger = sHasRear && (sRearStop || tm.r2wdRearMm < 250 || (tm.r2wdRearMm < 450 && tm.r2wdCmdThrPm < -120));
       const bool sRearWarn = sHasRear && (tm.r2wdRearMm < 600 && tm.r2wdCmdThrPm < -120);
+
       if (sRearDanger) {
         if (sRearStop) snprintf(buf[1], sizeof buf[1], "R-US!STOP! %3dcm", (int)(min(tm.r2wdRearMm, (uint16_t)9990) / 10));
-        else snprintf(buf[1], sizeof buf[1], "R-US!%3dcm HDG%3d", (int)(tm.r2wdRearMm / 10), hdg);
+        else snprintf(buf[1], sizeof buf[1], "R-US!%3dcm HDG%3d\x7F", (int)(tm.r2wdRearMm / 10), hdg);
+        rowCols[1] = th.danger;
       } else if (sFrontDanger) {
-        snprintf(buf[1], sizeof buf[1], "F-US!%3dcm HDG%3d", (int)(tm.r2wdSideLeftMm / 10), hdg);
+        snprintf(buf[1], sizeof buf[1], "F-US!%3dcm HDG%3d\x7F", (int)(tm.r2wdSideLeftMm / 10), hdg);
+        rowCols[1] = th.danger;
       } else if (!tofOk) {
-        if (tm.r2wdTofDiag & 0x80)      snprintf(buf[1], sizeof buf[1], "TOF: LOADING FW..");
-        else if (tm.r2wdTofDiag & 0x40) snprintf(buf[1], sizeof buf[1], "TOF: STARTING..");
-        else if (tm.r2wdI2cCount == 0)  snprintf(buf[1], sizeof buf[1], "I2C ERR PIN 19/23");
-        else                            snprintf(buf[1], sizeof buf[1], "TOF 0x29 OFFLINE");
+        if (tm.r2wdTofDiag & 0x80)      snprintf(buf[1], sizeof buf[1], "TOF: LOADING FW");
+        else if (tm.r2wdTofDiag & 0x40) snprintf(buf[1], sizeof buf[1], "TOF: STARTING");
+        else if (tm.r2wdI2cCount == 0)  snprintf(buf[1], sizeof buf[1], "I2C ERR 19/23");
+        else                            snprintf(buf[1], sizeof buf[1], "TOF OFFLINE");
+        rowCols[1] = th.danger;
       } else if (sRearWarn) {
-        snprintf(buf[1], sizeof buf[1], "R-US:%3dcm HDG%3d", (int)(tm.r2wdRearMm / 10), hdg);
+        snprintf(buf[1], sizeof buf[1], "R-US:%3dcm HDG%3d\x7F", (int)(tm.r2wdRearMm / 10), hdg);
+        rowCols[1] = th.warn;
       } else if (tm.r2wdMinFrontMm >= R2WD_TOF_INVALID_MM) {
-        snprintf(buf[1], sizeof buf[1], "TOF:CLR   HDG%3d", hdg);
+        snprintf(buf[1], sizeof buf[1], "TOF:CLR  HDG%3d\x7F", hdg);
+        rowCols[1] = th.ok;
       } else {
-        snprintf(buf[1], sizeof buf[1], "TOF:%3dcm HDG%3d", (int)(tm.r2wdMinFrontMm / 10), hdg);
+        snprintf(buf[1], sizeof buf[1], "TOF:%3dcm HDG%3d\x7F", (int)(tm.r2wdMinFrontMm / 10), hdg);
+        rowCols[1] = thermalRange565(tm.r2wdMinFrontMm, th);
       }
+
       float spdMs = constrain(tm.r2wdLinMms / 1000.0f, -9.99f, 9.99f);
       snprintf(buf[2], sizeof buf[2], "SPD%+5.2fm/s P:%3u%%", spdMs, tm.r2wdMaxPwmPct);
+      rowCols[0] = tm.r2wdEStop ? th.danger : th.ok;
+      railCols[0] = rowCols[0];
+      railCols[1] = rowCols[1];
+      rowCols[2] = th.text;
+      railCols[2] = th.accent;
     }
   } else {
-    // Mecanum Rover Telemetry Strip
     float v = 0;
     for (int i = 0; i < 4; i++) v += abs(tm.wheelMmS[i]) / 4.0f;
     snprintf(buf[0], sizeof buf[0], "SPD %4.2f  BAT %.1fV", v / 1000.0f, tm.vbat);
     bool isAuto = (tm.roverMode == MODE_AUTO || tm.semiAuto);
-    if (isAuto) {
-      const char *stWord = (tm.autoState < 12) ? AUTO_STATE_WORDS[tm.autoState] : "AUTO";
-      snprintf(buf[1], sizeof buf[1], "HDG %3d  %-8s", tm.roverHeading, stWord);
-    } else {
-      snprintf(buf[1], sizeof buf[1], "HDG %3d  %-8s", tm.roverHeading, MODE_NAMES_REMOTE[tm.roverMode % MODE_COUNT]);
-    }
-    char usStr[8];
-    if (tm.ultraMm > 0) snprintf(usStr, sizeof usStr, "%3dcm", tm.ultraMm / 10);
-    else snprintf(usStr, sizeof usStr, " --- ");
-
-    char tofStr[8];
+    const char *mWord = isAuto ? ((tm.autoState < 12) ? AUTO_STATE_WORDS[tm.autoState] : "AUTO") : MODE_NAMES_REMOTE[tm.roverMode % MODE_COUNT];
+    snprintf(buf[1], sizeof buf[1], "HDG %3d\x7F  %-8s", tm.roverHeading, mWord);
+    char usStr[8], tofStr[8];
+    if (tm.ultraMm > 0) snprintf(usStr, sizeof usStr, "%3dcm", tm.ultraMm / 10); else strcpy(usStr, "---");
     uint16_t minTof = (tm.tofMm[0] > 0 && tm.tofMm[1] > 0) ? min(tm.tofMm[0], tm.tofMm[1]) : max(tm.tofMm[0], tm.tofMm[1]);
-    if (minTof > 0) snprintf(tofStr, sizeof tofStr, "%3dcm", minTof / 10);
-    else snprintf(tofStr, sizeof tofStr, " --- ");
-
+    if (minTof > 0) snprintf(tofStr, sizeof tofStr, "%3dcm", minTof / 10); else strcpy(tofStr, "---");
     snprintf(buf[2], sizeof buf[2], "TOF %s US %s", tofStr, usStr);
+    rowCols[0] = (tm.vbatPct < 20) ? th.danger : th.text;
+    rowCols[1] = isAuto ? th.ok : th.accent;
+    rowCols[2] = th.textSub;
+    railCols[0] = th.ok; railCols[1] = rowCols[1]; railCols[2] = th.accent;
   }
 
-  tft->setTextSize(2);
   for (int i = 0; i < 3; i++) {
-    if (strcmp(buf[i], stripLast[i]) == 0) continue;
-    strcpy(stripLast[i], buf[i]);
-    int y = STRIP_Y + 4 + i * 26;
-    tft->fillRect(0, y - 2, 240, 24, 0x0000);
-
-    uint16_t rowColor = 0xFFFF; // Pure bold white
-    if (i == 0 && tm.vbatPct < 20) rowColor = 0xF800; // Low-battery red warning alert
-    if (tm.devMode == DEV_ARM) {
-      if (i == 1 && tm.isEStop) rowColor = 0xF800;
-      else if (i == 1 && tm.armGripStalled) rowColor = 0xFD20;
-    } else if (tm.devMode == DEV_ROVER2WD) {
-      const bool sHasFrontUs = (tm.r2wdAuxMask & R2WD_AUX_SENS_US_FRONT) != 0;
-      const bool sHasRear = (tm.r2wdAuxMask & R2WD_AUX_SENS_US_REAR) != 0;
-      const bool sRearStop = ((tm.r2wdAuxMask & R2WD_AUX_FLAG_REAR_STOP) != 0) || ((tm.r2wdCliffMask & 0x01) != 0);
-      const bool sFrontDanger = sHasFrontUs && (tm.r2wdSideLeftMm < 200 || (tm.r2wdSideLeftMm < 350 && tm.r2wdCmdThrPm > 120));
-      const bool sRearDanger = sHasRear && (sRearStop || tm.r2wdRearMm < 250 || (tm.r2wdRearMm < 450 && tm.r2wdCmdThrPm < -120));
-      const bool sRearWarn = sHasRear && (tm.r2wdRearMm < 600 && tm.r2wdCmdThrPm < -120);
-      if (!tm.r2wdLinked && i == 0) rowColor = 0xFFE0;
-      else if (i == 0 && tm.r2wdEStop) rowColor = 0xF800;
-      else if (i == 0 && tm.r2wdLinked) rowColor = 0x07E0;
-      else if (i == 1 && tm.r2wdLinked && (sRearDanger || sFrontDanger)) rowColor = 0xF800;
-      else if (i == 1 && tm.r2wdLinked && !(tm.r2wdStatusFlags & R2WD_STATUS_TOF_OK)) rowColor = 0xF800;
-      else if (i == 1 && tm.r2wdLinked && tm.r2wdMinFrontMm < 250) rowColor = 0xF800;
-      else if (i == 1 && tm.r2wdLinked && sRearWarn) rowColor = 0xFD20;
-      else if (i == 1 && tm.r2wdLinked) rowColor = 0x07FF;
-    } else {
-      bool isAuto = (tm.roverMode == MODE_AUTO || tm.semiAuto);
-      if (i == 1 && isAuto) {
-        if (tm.autoState == 6 || tm.autoState == 11) rowColor = 0xF800;
-        else if (tm.autoState == 1 || tm.autoState == 2) rowColor = 0xFFE0;
-        else if (tm.autoState == 0) rowColor = 0x07E0;
-        else rowColor = 0x07FF;
-      }
-    }
-
-    tft->setTextColor(rowColor, 0x0000);
-    tft->setCursor(12, y);
-    tft->print(buf[i]);
-    tft->setCursor(13, y);
-    tft->print(buf[i]);
+    int y = STRIP_Y + 3 + i * 26;
+    fillRoundRectAA(fb, 4, y, 232, 23, 4, th.stripCard, th.bg);
+    drawRoundRectAA(fb, 4, y, 232, 23, 4, th.border, 150);
+    fillRoundRectAA(fb, 6, y + 3, 3, 17, 1, railCols[i], railCols[i]);
+    drawTextAA(fb, FONT_MONO, 15, y + 4, buf[i], rowCols[i], ALIGN_LEFT);
   }
 }
 
 void DisplayUI::render(const RemoteTelemetry &tm) {
-  canvas->fillScreen(C_BG);
+  uint16_t *fb = canvas ? canvas->getFramebuffer() : nullptr;
+  const UiThemePalette &th = uiTheme(tm.uiTheme);
+  if (fb) {
+    fillRectVGrad(fb, 0, 0, FB_W, CH, th.bg, th.bgGradBot);
+  } else {
+    canvas->fillScreen(0x0000);
+  }
+
   if (inMenu) drawMenu(tm);
   else if (tm.devMode == DEV_ARM) {
     switch (view) {
@@ -1851,8 +1386,8 @@ void DisplayUI::render(const RemoteTelemetry &tm) {
       default:            drawAttitude(tm); break;
     }
   }
-  canvas->flush();
   drawStrip(tm);
+  canvas->flush();
 }
 
 int DisplayUI::menuSelect(RemoteTelemetry &tm) {
@@ -1868,14 +1403,13 @@ int DisplayUI::menuSelect(RemoteTelemetry &tm) {
     case 2:
       tm.armActiveJoint = (tm.armActiveJoint + 1) % 6;
       return ACT_ARM_SEL_JOINT;
-    case 3:
-      return ACT_ARM_PRESET;
+    case 3: return ACT_ARM_PRESET;
     case 4:
       tm.armCalRefIdx = (tm.armCalRefIdx + 1) % 5;
       return ACT_ARM_CAL_ANGLE;
     case 5: {
       uint8_t aj = tm.armActiveJoint % 6;
-      tm.armTrimUs[aj] = 0; // Click resets trim of active joint to 0 us
+      tm.armTrimUs[aj] = 0;
       return ACT_ARM_TRIM_US;
     }
     case 6:
@@ -1885,7 +1419,7 @@ int DisplayUI::menuSelect(RemoteTelemetry &tm) {
       tm.armClawStrokeMs = (tm.armClawStrokeMs >= 1000) ? 240 : tm.armClawStrokeMs + 80;
       return ACT_ARM_CLAW_STROKE;
     case 8:
-      tm.armClawJogCmd = 2; // Click anchors current physical jaw position as 0.0 deg (Open Zero)
+      tm.armClawJogCmd = 2;
       return ACT_ARM_CLAW_JOG;
     case 9:
       tm.roverMode = (tm.roverMode + 1) % MODE_COUNT;
@@ -1895,12 +1429,8 @@ int DisplayUI::menuSelect(RemoteTelemetry &tm) {
       tm.semiAuto = !tm.semiAuto;
       tm.roverMode = tm.semiAuto ? MODE_AUTO : MODE_TANK;
       return ACT_SEMI_AUTO;
-    case 11:
-      tm.autoSpeed = (tm.autoSpeed >= 100) ? 5 : tm.autoSpeed + 5;
-      return ACT_AUTO_SPEED;
-    case 12:
-      tm.crashProtect = !tm.crashProtect;
-      return ACT_CRASH_PROT;
+    case 11: tm.autoSpeed = (tm.autoSpeed >= 100) ? 5 : tm.autoSpeed + 5; return ACT_AUTO_SPEED;
+    case 12: tm.crashProtect = !tm.crashProtect; return ACT_CRASH_PROT;
     case 13: tm.ctrlSource = (tm.ctrlSource == CTRL_JOYSTICK) ? CTRL_AIR_REMOTE : CTRL_JOYSTICK; return ACT_CTRL;
     case 14: tm.airAxis = (tm.airAxis + 1) % 6; return ACT_AIR_AXIS;
     case 15: tm.speedLimit = (tm.speedLimit >= 100) ? 10 : tm.speedLimit + 5; return ACT_SPEED;
@@ -1929,26 +1459,17 @@ int DisplayUI::menuSelect(RemoteTelemetry &tm) {
       tm.r2wdMaxPwmPct = (tm.r2wdMaxPwmPct >= 95) ? 15 : min((int)tm.r2wdMaxPwmPct + 5, 95);
       return ACT_R2WD_MAX_PWM;
     case 35: return ACT_R2WD_SCAN360;
-    case 36:
-      tm.r2wdReturnHome = !tm.r2wdReturnHome;
-      return ACT_R2WD_RET_HOME;
-    case 37:
-      tm.r2wdUseMag = !tm.r2wdUseMag;
-      return ACT_R2WD_MAG_FUSE;
-    case 38:
-      tm.r2wdInvLeft = !tm.r2wdInvLeft;
-      return ACT_R2WD_INV_L;
-    case 39:
-      tm.r2wdInvRight = !tm.r2wdInvRight;
-      return ACT_R2WD_INV_R;
-    case 40:
-      tm.r2wdRearGuard = !tm.r2wdRearGuard;
-      return ACT_R2WD_REAR_GUARD;
+    case 36: tm.r2wdReturnHome = !tm.r2wdReturnHome; return ACT_R2WD_RET_HOME;
+    case 37: tm.r2wdUseMag = !tm.r2wdUseMag; return ACT_R2WD_MAG_FUSE;
+    case 38: tm.r2wdInvLeft = !tm.r2wdInvLeft; return ACT_R2WD_INV_L;
+    case 39: tm.r2wdInvRight = !tm.r2wdInvRight; return ACT_R2WD_INV_R;
+    case 40: tm.r2wdRearGuard = !tm.r2wdRearGuard; return ACT_R2WD_REAR_GUARD;
     case 41: return ACT_SAVE_SETTINGS;
     case 42: inMenu = false; return ACT_EXIT;
-    case 43:
-      tm.r2wdTof3dView = !tm.r2wdTof3dView;
-      return ACT_R2WD_TOF_VIEW;
+    case 43: tm.r2wdTof3dView = !tm.r2wdTof3dView; return ACT_R2WD_TOF_VIEW;
+    case 44:
+      tm.uiTheme = (tm.uiTheme + 1) % THEME_COUNT;
+      return ACT_UI_THEME;
   }
   return ACT_NONE;
 }
@@ -1956,142 +1477,72 @@ int DisplayUI::menuSelect(RemoteTelemetry &tm) {
 int DisplayUI::menuAdjust(RemoteTelemetry &tm, int dir) {
   if (!inMenu) return ACT_NONE;
   switch (menuIndex) {
-    case 0: // Target Device
-      if (dir > 0) tm.devMode = (tm.devMode + 1) % DEV_COUNT;
-      else tm.devMode = (tm.devMode + DEV_COUNT - 1) % DEV_COUNT;
+    case 0:
+      tm.devMode = (tm.devMode + (dir > 0 ? 1 : DEV_COUNT - 1)) % DEV_COUNT;
       setDeviceMode(tm.devMode);
       return ACT_DEV_TARGET;
-    case 1: // Arm Ctrl Mode
-      if (dir > 0) tm.armCtrlMode = (tm.armCtrlMode + 1) % 4;
-      else tm.armCtrlMode = (tm.armCtrlMode + 3) % 4;
+    case 1:
+      tm.armCtrlMode = (tm.armCtrlMode + (dir > 0 ? 1 : 3)) % 4;
       return ACT_ARM_CTRL_MODE;
-    case 2: // Arm Sel Joint
-      if (dir > 0) tm.armActiveJoint = (tm.armActiveJoint + 1) % 6;
-      else tm.armActiveJoint = (tm.armActiveJoint + 5) % 6;
+    case 2:
+      tm.armActiveJoint = (tm.armActiveJoint + (dir > 0 ? 1 : 5)) % 6;
       return ACT_ARM_SEL_JOINT;
-    case 3: // Arm Preset
-      if (dir > 0) tm.armPresetIdx = (tm.armPresetIdx + 1) % 7;
-      else tm.armPresetIdx = (tm.armPresetIdx + 6) % 7;
+    case 3:
+      tm.armPresetIdx = (tm.armPresetIdx + (dir > 0 ? 1 : 6)) % 7;
       return ACT_ARM_PRESET;
-    case 4: // Cal Ref Angle (-90, -45, 0, +45, +90)
-      if (dir > 0) tm.armCalRefIdx = (tm.armCalRefIdx + 1) % 5;
-      else tm.armCalRefIdx = (tm.armCalRefIdx + 4) % 5;
+    case 4:
+      tm.armCalRefIdx = (tm.armCalRefIdx + (dir > 0 ? 1 : 4)) % 5;
       return ACT_ARM_CAL_ANGLE;
-    case 5: { // Servo Trim us (or Claw 360 Stop Pulse trim)
+    case 5: {
       uint8_t aj = tm.armActiveJoint % 6;
       tm.armTrimUs[aj] = constrain((int)tm.armTrimUs[aj] + dir * 10, -350, 350);
       return ACT_ARM_TRIM_US;
     }
-    case 6: // J6 Claw Mode (180 Pos / 360 Cont / 360 Stop Cal)
-      if (dir > 0) tm.armClawMode = (tm.armClawMode + 1) % 3;
-      else tm.armClawMode = (tm.armClawMode + 2) % 3;
-      return ACT_ARM_CLAW_MODE;
-    case 7: // Claw Stroke ms
-      tm.armClawStrokeMs = constrain((int)tm.armClawStrokeMs + dir * 40, 160, 2000);
-      return ACT_ARM_CLAW_STROKE;
-    case 8: // Claw Jog Open (-1) / Close (+1)
-      tm.armClawJogCmd = (dir > 0) ? 1 : -1;
-      return ACT_ARM_CLAW_JOG;
-    case 9: // Drive Mode
-      if (dir > 0) tm.roverMode = (tm.roverMode + 1) % MODE_COUNT;
-      else tm.roverMode = (tm.roverMode + MODE_COUNT - 1) % MODE_COUNT;
+    case 6: tm.armClawMode = (tm.armClawMode + (dir > 0 ? 1 : 2)) % 3; return ACT_ARM_CLAW_MODE;
+    case 7: tm.armClawStrokeMs = constrain((int)tm.armClawStrokeMs + dir * 40, 160, 2000); return ACT_ARM_CLAW_STROKE;
+    case 8: tm.armClawJogCmd = (dir > 0) ? 1 : -1; return ACT_ARM_CLAW_JOG;
+    case 9:
+      tm.roverMode = (tm.roverMode + (dir > 0 ? 1 : MODE_COUNT - 1)) % MODE_COUNT;
       tm.semiAuto = (tm.roverMode == MODE_AUTO);
       return ACT_MODE;
-    case 10: // Semi-Auto Mode
-      tm.semiAuto = (dir > 0);
-      tm.roverMode = tm.semiAuto ? MODE_AUTO : MODE_TANK;
-      return ACT_SEMI_AUTO;
-    case 11: // Auto Speed
-      tm.autoSpeed = constrain((int)tm.autoSpeed + dir * 5, 5, 100);
-      return ACT_AUTO_SPEED;
-    case 12: // Crash Protect
-      tm.crashProtect = (dir > 0);
-      return ACT_CRASH_PROT;
-    case 13: // Control Input
-      tm.ctrlSource = (tm.ctrlSource == CTRL_JOYSTICK) ? CTRL_AIR_REMOTE : CTRL_JOYSTICK;
-      return ACT_CTRL;
-    case 14: // Air Gyro Axis
-      if (dir > 0) tm.airAxis = (tm.airAxis + 1) % 6;
-      else tm.airAxis = (tm.airAxis + 5) % 6;
-      return ACT_AIR_AXIS;
-    case 15: // Speed Limit
-      tm.speedLimit = constrain((int)tm.speedLimit + dir * 5, 10, 100);
-      return ACT_SPEED;
-    case 16: // Deadzone
-      tm.deadzonePct = constrain((int)tm.deadzonePct + dir * 2, 2, 20);
-      return ACT_DEADZONE;
-    case 17: // Expo Curve
-      tm.expoPct = constrain((int)tm.expoPct + dir * 15, 0, 90);
-      return ACT_EXPO;
-    case 18: // Trim Fwd
-      tm.trimFwd = constrain((int)tm.trimFwd + dir * 2, -10, 10);
-      return ACT_TRIM_FWD;
-    case 19: // Trim Strafe
-      tm.trimStrafe = constrain((int)tm.trimStrafe + dir * 2, -10, 10);
-      return ACT_TRIM_STR;
-    case 20: // Trim Yaw
-      tm.trimYaw = constrain((int)tm.trimYaw + dir * 2, -10, 10);
-      return ACT_TRIM_YAW;
-    case 21: // Gyro Smoothing
-      tm.gyroSmoothing = constrain((int)tm.gyroSmoothing + dir * 1, 1, 10);
-      return ACT_GYRO_SMOOTH;
-    case 22: // Brightness
+    case 10: tm.semiAuto = (dir > 0); tm.roverMode = tm.semiAuto ? MODE_AUTO : MODE_TANK; return ACT_SEMI_AUTO;
+    case 11: tm.autoSpeed = constrain((int)tm.autoSpeed + dir * 5, 5, 100); return ACT_AUTO_SPEED;
+    case 12: tm.crashProtect = (dir > 0); return ACT_CRASH_PROT;
+    case 13: tm.ctrlSource = (tm.ctrlSource == CTRL_JOYSTICK) ? CTRL_AIR_REMOTE : CTRL_JOYSTICK; return ACT_CTRL;
+    case 14: tm.airAxis = (tm.airAxis + (dir > 0 ? 1 : 5)) % 6; return ACT_AIR_AXIS;
+    case 15: tm.speedLimit = constrain((int)tm.speedLimit + dir * 5, 10, 100); return ACT_SPEED;
+    case 16: tm.deadzonePct = constrain((int)tm.deadzonePct + dir * 2, 2, 20); return ACT_DEADZONE;
+    case 17: tm.expoPct = constrain((int)tm.expoPct + dir * 15, 0, 90); return ACT_EXPO;
+    case 18: tm.trimFwd = constrain((int)tm.trimFwd + dir * 2, -10, 10); return ACT_TRIM_FWD;
+    case 19: tm.trimStrafe = constrain((int)tm.trimStrafe + dir * 2, -10, 10); return ACT_TRIM_STR;
+    case 20: tm.trimYaw = constrain((int)tm.trimYaw + dir * 2, -10, 10); return ACT_TRIM_YAW;
+    case 21: tm.gyroSmoothing = constrain((int)tm.gyroSmoothing + dir, 1, 10); return ACT_GYRO_SMOOTH;
+    case 22:
       tm.brightness = constrain((int)tm.brightness + dir * 10, 10, 100);
       setBacklight(tm.brightness);
       return ACT_BRIGHT;
-    case 23: // Haptics
-      tm.hapticsOn = (dir > 0);
-      return ACT_HAPTICS;
-    case 24: // Haptic Strength
-      tm.hapticStrength = constrain((int)tm.hapticStrength + dir * 10, 0, 100);
-      return ACT_HAPTIC_STR;
-    case 25: // Enc Mode
-      if (dir > 0) tm.encMode = (tm.encMode + 1) % 3;
-      else tm.encMode = (tm.encMode + 2) % 3;
-      return ACT_ENC_MODE;
-    case 26: // Enc Repeat
-      if (dir > 0) tm.encRepeat = (tm.encRepeat + 1) % 4;
-      else tm.encRepeat = (tm.encRepeat + 3) % 4;
-      return ACT_ENC_REPEAT;
-    case 27: // Enc DT Pin
-      if (dir > 0) tm.encDtPin = (tm.encDtPin + 1) % 3;
-      else tm.encDtPin = (tm.encDtPin + 2) % 3;
-      return ACT_ENC_PIN;
-    case 28: // Enc Sens
-      if (dir > 0) tm.encSens = (tm.encSens + 1) % 3;
-      else tm.encSens = (tm.encSens + 2) % 3;
-      return ACT_ENC_SENS;
-    case 33: // 2WD Mode
+    case 23: tm.hapticsOn = (dir > 0); return ACT_HAPTICS;
+    case 24: tm.hapticStrength = constrain((int)tm.hapticStrength + dir * 10, 0, 100); return ACT_HAPTIC_STR;
+    case 25: tm.encMode = (tm.encMode + (dir > 0 ? 1 : 2)) % 3; return ACT_ENC_MODE;
+    case 26: tm.encRepeat = (tm.encRepeat + (dir > 0 ? 1 : 3)) % 4; return ACT_ENC_REPEAT;
+    case 27: tm.encDtPin = (tm.encDtPin + (dir > 0 ? 1 : 2)) % 3; return ACT_ENC_PIN;
+    case 28: tm.encSens = (tm.encSens + (dir > 0 ? 1 : 2)) % 3; return ACT_ENC_SENS;
+    case 33:
       tm.r2wdMode = r2wdModeStep(tm.r2wdMode, dir);
       tm.r2wdEStop = false;
       return ACT_R2WD_MODE;
-    case 34: // 2WD Max PWM
-      tm.r2wdMaxPwmPct = constrain((int)tm.r2wdMaxPwmPct + dir * 5, 15, 95);
-      return ACT_R2WD_MAX_PWM;
-    case 35: // 2WD 360 Scan
-      return ACT_R2WD_SCAN360;
-    case 36: // 2WD Return Home
-      tm.r2wdReturnHome = (dir > 0);
-      return ACT_R2WD_RET_HOME;
-    case 37: // 2WD Mag Fuse
-      tm.r2wdUseMag = (dir > 0);
-      return ACT_R2WD_MAG_FUSE;
-    case 38: // 2WD Inv Left
-      tm.r2wdInvLeft = (dir > 0);
-      return ACT_R2WD_INV_L;
-    case 39: // 2WD Inv Right
-      tm.r2wdInvRight = (dir > 0);
-      return ACT_R2WD_INV_R;
-    case 40: // 2WD Rear Guard
-      tm.r2wdRearGuard = (dir > 0);
-      return ACT_R2WD_REAR_GUARD;
-    case 43: // 2WD ToF View
-      tm.r2wdTof3dView = (dir > 0);
-      return ACT_R2WD_TOF_VIEW;
-    default:
-      break;
+    case 34: tm.r2wdMaxPwmPct = constrain((int)tm.r2wdMaxPwmPct + dir * 5, 15, 95); return ACT_R2WD_MAX_PWM;
+    case 35: return ACT_R2WD_SCAN360;
+    case 36: tm.r2wdReturnHome = (dir > 0); return ACT_R2WD_RET_HOME;
+    case 37: tm.r2wdUseMag = (dir > 0); return ACT_R2WD_MAG_FUSE;
+    case 38: tm.r2wdInvLeft = (dir > 0); return ACT_R2WD_INV_L;
+    case 39: tm.r2wdInvRight = (dir > 0); return ACT_R2WD_INV_R;
+    case 40: tm.r2wdRearGuard = (dir > 0); return ACT_R2WD_REAR_GUARD;
+    case 43: tm.r2wdTof3dView = (dir > 0); return ACT_R2WD_TOF_VIEW;
+    case 44:
+      tm.uiTheme = (tm.uiTheme + (dir > 0 ? 1 : THEME_COUNT - 1)) % THEME_COUNT;
+      return ACT_UI_THEME;
+    default: break;
   }
   return ACT_NONE;
 }
-
-

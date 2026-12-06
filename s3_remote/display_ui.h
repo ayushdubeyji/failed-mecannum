@@ -7,6 +7,7 @@
 #include "rover2wd_proto.h"
 #include "car_render.h"
 #include "arm_render.h"
+#include "ui_theme.h"
 
 enum DeviceMode { DEV_ROVER = 0, DEV_ARM, DEV_ROVER2WD, DEV_COUNT };
 enum ArmCtrlMode { ARM_CTRL_JOINT = 0, ARM_CTRL_CARTESIAN, ARM_CTRL_AIR_TILT, ARM_CTRL_PRESETS, ARM_CTRL_COUNT };
@@ -31,7 +32,7 @@ enum UiAction {
   ACT_CAL_LEVEL, ACT_ZERO_YAW,
   ACT_R2WD_MODE, ACT_R2WD_MAX_PWM, ACT_R2WD_SCAN360, ACT_R2WD_RET_HOME, ACT_R2WD_MAG_FUSE,
   ACT_R2WD_INV_L, ACT_R2WD_INV_R, ACT_R2WD_REAR_GUARD, ACT_R2WD_TOF_VIEW,
-  ACT_SAVE_SETTINGS, ACT_EXIT
+  ACT_UI_THEME, ACT_SAVE_SETTINGS, ACT_EXIT
 };
 
 struct RemoteTelemetry {
@@ -66,6 +67,7 @@ struct RemoteTelemetry {
   int8_t trimYaw = 0;          // -15% to +15%
   uint8_t gyroSmoothing = 4;   // 1 to 10
   uint8_t brightness = 80;     // 10% to 100%, 5% steps
+  uint8_t uiTheme = THEME_OBSIDIAN; // 0..THEME_COUNT-1
   bool hapticsOn = true;
   uint8_t hapticStrength = 70; // 0% to 100%, 10% steps
 
@@ -189,7 +191,7 @@ public:
   bool inMenu = false;
   int menuIndex = 0;
   UiView view = VIEW_ATTITUDE;
-  static const int MENU_ITEM_COUNT = 44;
+  static const int MENU_ITEM_COUNT = 45;
 
   void begin();
   void setBacklight(uint8_t percent);
@@ -245,7 +247,7 @@ private:
   SensorDot sensorDots[48];
   uint8_t sensorDotCount = 0, sensorDotHead = 0;
 
-  void drawHeader(const RemoteTelemetry &tm, const char *title);
+  void drawHeader(const RemoteTelemetry &tm, const char *title, int pageIdx = -1, int pageCount = 0);
   void drawAttitude(const RemoteTelemetry &tm);
   void drawMap(const RemoteTelemetry &tm);
   void drawSensors(const RemoteTelemetry &tm);

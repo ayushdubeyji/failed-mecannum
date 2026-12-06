@@ -1015,6 +1015,8 @@ void loadPreferences() {
     telemetry.trimYaw = prefs.getChar("tyaw", 0);
     telemetry.gyroSmoothing = prefs.getUChar("gyros", 4);
     telemetry.brightness = prefs.getUChar("brt", 80);
+    telemetry.uiTheme = prefs.getUChar("theme", THEME_OBSIDIAN);
+    if (telemetry.uiTheme >= THEME_COUNT) telemetry.uiTheme = THEME_OBSIDIAN;
     telemetry.hapticsOn = prefs.getBool("hapt", true);
     telemetry.hapticStrength = constrain((int)prefs.getUChar("hstr", 70), 0, 100);
     telemetry.encMode = firstJogMigr ? 0 : prefs.getUChar("emode", 0);
@@ -1093,6 +1095,7 @@ void savePreferences() {
     prefs.putChar("tyaw", telemetry.trimYaw);
     prefs.putUChar("gyros", telemetry.gyroSmoothing);
     prefs.putUChar("brt", telemetry.brightness);
+    prefs.putUChar("theme", telemetry.uiTheme);
     prefs.putBool("hapt", telemetry.hapticsOn);
     prefs.putUChar("hstr", telemetry.hapticStrength);
     prefs.putUChar("emode", telemetry.encMode);
@@ -1216,6 +1219,7 @@ void handleMenuAction(int act) {
       else haptics.stop();
       break;
     case ACT_BRIGHT: ui.setBacklight(telemetry.brightness); break;
+    case ACT_UI_THEME: haptics.play(FX_CLICK); savePreferences(); break;
     case ACT_ENC_MODE:
     case ACT_ENC_PIN:
       resolveActiveDtPin();
