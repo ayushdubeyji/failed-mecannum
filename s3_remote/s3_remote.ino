@@ -4,6 +4,7 @@
 #include <HTTPClient.h>
 #include <WebServer.h>
 #include <esp_now.h>
+#include <esp_system.h>
 #include <esp_wifi.h>
 #include <ArduinoOTA.h>
 #include <Preferences.h>
@@ -44,10 +45,13 @@ uint16_t r2wdPacketSeq = 0;
 unsigned long r2wdScan360Until = 0;
 uint8_t currentWifiCh = 1;
 unsigned long r2wdModeAuthoritativeUntil = 0;
+unsigned long r2wdExplicitModeUntil = 0;
 unsigned long r2wdLocalPwmUntil = 0;
 unsigned long r2wdLocalMagUntil = 0;
 unsigned long r2wdLocalInputAt = 0;
 uint8_t prevPcRelayMode = 255;
+uint32_t prevPcRelaySeq = 0;
+uint8_t pcCmdMode = R2WD_MODE_MANUAL;
 bool prevPcRelayEstop = false;
 bool prevPcRelayInit = false;
 bool r2wdLocalModePending = false;
@@ -496,52 +500,73 @@ static void drainPendingPcCommands(unsigned long now) {
   if (doTune) {
     if (tune.max_pwm_pct >= 15 && tune.max_pwm_pct <= 95) {
       telemetry.r2wdMaxPwmPct = tune.max_pwm_pct;
-      r2wdLocalPwmUntil = now + 900UL;
     }
     telemetry.r2wdUseMag = ((tune.flags & 0x01u) != 0);
+    telemetry.r2wdInvLeft = ((tune.flags & 0x08u) != 0);
+    telemetry.r2wdInvRight = ((tune.flags & 0x10u) != 0);
     r2wdLocalMagUntil = now + 1200UL;
   }
   if (doCmd) {
-    const bool pcEstopNow = ((cmd.cmd_flags & R2WD_PC_CMD_ESTOP) != 0) || (cmd.mode == R2WD_MODE_ESTOP);
-    const bool pcEstopEdge = (!prevPcRelayInit && pcEstopNow) || (prevPcRelayInit && pcEstopNow != prevPcRelayEstop);
-    const bool pcModeEdge = (!prevPcRelayInit) || (cmd.mode != prevPcRelayMode);
-    const bool s3JustTouched = (r2wdLocalInputAt != 0) && ((now - r2wdLocalInputAt) < 1500UL);
-    prevPcRelayMode = cmd.mode;
-    prevPcRelayEstop = pcEstopNow;
-    prevPcRelayInit = true;
+    const bool s3JustTouched = (r2wdLocalInputAt != 0) && ((now - r2wdLocalInputAt) < 450UL);
+    if (!s3JustTouched) {
+      const bool pcEstopNow = ((cmd.cmd_flags & R2WD_PC_CMD_ESTOP) != 0) || (cmd.mode == R2WD_MODE_ESTOP);
+      const bool pcEstopEdge = (!prevPcRelayInit && pcEstopNow) || (prevPcRelayInit && pcEstopNow != prevPcRelayEstop);
+      const bool pcExplicitFlag = (cmd.cmd_flags & R2WD_PC_CMD_EXPLICIT_MODE) != 0;
+      const bool pcModeEdge = (!prevPcRelayInit) ||
+                              (cmd.mode != prevPcRelayMode) ||
+                              (pcExplicitFlag && cmd.seq != prevPcRelaySeq && cmd.mode != telemetry.r2wdMode);
+      prevPcRelayMode = cmd.mode;
+      prevPcRelaySeq = cmd.seq;
+      prevPcRelayEstop = pcEstopNow;
+      prevPcRelayInit = true;
+      pcCmdMode = cmd.mode;
 
-    if (pcEstopNow) {
-      if (pcEstopEdge && !s3JustTouched) {
-        telemetry.r2wdEStop = true;
-        telemetry.r2wdReturnHome = false;
-        pcCmdThrPm = 0;
-        pcCmdStrPm = 0;
-        pcCmdUntilMs = 0;
-        r2wdModeAuthoritativeUntil = now + 900UL;
-      }
-    } else if (!s3JustTouched) {
-      if (pcEstopEdge) telemetry.r2wdEStop = false;
-      if (pcModeEdge && cmd.mode <= R2WD_MODE_AUTO_MAP && cmd.mode != telemetry.r2wdMode) {
-        telemetry.r2wdEStop = false;
-        telemetry.r2wdReturnHome = false;
-        telemetry.r2wdMode = cmd.mode;
-        r2wdModeAuthoritativeUntil = now + 1200UL;
-      }
-      if (cmd.cmd_flags & R2WD_PC_CMD_360_SCAN) {
-        r2wdScan360Until = now + 900UL;
-      }
-      if (cmd.cmd_flags & R2WD_PC_CMD_USE_MAG) {
-        telemetry.r2wdUseMag = true;
-        r2wdLocalMagUntil = now + 1200UL;
-      }
-      if (abs((int)cmd.throttle_permille) > 5 || abs((int)cmd.steer_permille) > 5) {
-        pcCmdThrPm = constrain(cmd.throttle_permille, (int16_t)-1000, (int16_t)1000);
-        pcCmdStrPm = constrain(cmd.steer_permille, (int16_t)-1000, (int16_t)1000);
-        pcCmdUntilMs = now + 550UL;
-      } else if (fabsf(cmd.linear_vel_mps) > 0.01f || fabsf(cmd.angular_vel_radps) > 0.02f) {
-        pcCmdThrPm = (int16_t)constrain(lroundf((cmd.linear_vel_mps / 0.95f) * 1000.0f), -1000L, 1000L);
-        pcCmdStrPm = (int16_t)constrain(lroundf((cmd.angular_vel_radps / 4.20f) * 1000.0f), -1000L, 1000L);
-        pcCmdUntilMs = now + 550UL;
+      if (pcEstopNow) {
+        if (pcEstopEdge || (pcExplicitFlag && !telemetry.r2wdEStop)) {
+          telemetry.r2wdEStop = true;
+          telemetry.r2wdReturnHome = false;
+          pcCmdThrPm = 0;
+          pcCmdStrPm = 0;
+          pcCmdUntilMs = 0;
+          r2wdLocalInputAt = 0;
+          r2wdExplicitModeUntil = 0;
+          r2wdModeAuthoritativeUntil = now + 900UL;
+        }
+      } else {
+        if (pcEstopEdge || (pcExplicitFlag && telemetry.r2wdEStop)) telemetry.r2wdEStop = false;
+        if (pcModeEdge && cmd.mode <= R2WD_MODE_AUTO_MAP && cmd.mode != telemetry.r2wdMode) {
+          telemetry.r2wdEStop = false;
+          telemetry.r2wdReturnHome = false;
+          telemetry.r2wdMode = cmd.mode;
+          r2wdLocalInputAt = 0;
+          r2wdExplicitModeUntil = 0;
+          r2wdModeAuthoritativeUntil = now + 900UL;
+        }
+        if (cmd.cmd_flags & R2WD_PC_CMD_360_SCAN) {
+          r2wdScan360Until = now + 900UL;
+        }
+        if (cmd.cmd_flags & R2WD_PC_CMD_USE_MAG) {
+          telemetry.r2wdUseMag = true;
+          r2wdLocalMagUntil = now + 1200UL;
+        }
+        if (cmd.mode == R2WD_MODE_MANUAL || cmd.mode == R2WD_MODE_SEMI_AUTO) {
+          if (abs((int)cmd.throttle_permille) > 5 || abs((int)cmd.steer_permille) > 5) {
+            pcCmdThrPm = constrain(cmd.throttle_permille, (int16_t)-1000, (int16_t)1000);
+            pcCmdStrPm = constrain(cmd.steer_permille, (int16_t)-1000, (int16_t)1000);
+            pcCmdUntilMs = now + 550UL;
+          } else if (fabsf(cmd.linear_vel_mps) > 0.01f || fabsf(cmd.angular_vel_radps) > 0.02f) {
+            pcCmdThrPm = (int16_t)constrain(lroundf((cmd.linear_vel_mps / 0.95f) * 1000.0f), -1000L, 1000L);
+            pcCmdStrPm = (int16_t)constrain(lroundf((cmd.angular_vel_radps / 4.20f) * 1000.0f), -1000L, 1000L);
+            pcCmdUntilMs = now + 550UL;
+          } else {
+            pcCmdThrPm = 0;
+            pcCmdStrPm = 0;
+          }
+        } else {
+          pcCmdThrPm = 0;
+          pcCmdStrPm = 0;
+          pcCmdUntilMs = 0;
+        }
       }
     }
   }
@@ -652,7 +677,8 @@ void processEspNowRxQueue(unsigned long now) {
         r2wdLocalPwmPending = false;
         r2wdLocalPwmUntil = now + 800;
       }
-      if (now >= r2wdModeAuthoritativeUntil) {
+      const bool pushAutoMomentary = (telemetry.devMode == DEV_ROVER2WD) && (telemetry.ctrlSource == CTRL_JOYSTICK) && telemetry.deadmanEngaged;
+      if (now >= r2wdModeAuthoritativeUntil && !pushAutoMomentary) {
         if (rt->mode == R2WD_MODE_ESTOP) {
           telemetry.r2wdEStop = true;
           telemetry.r2wdReturnHome = false;
@@ -862,6 +888,9 @@ void sendPacket(uint8_t type, int8_t x, int8_t y, int8_t z, int16_t arg, uint8_t
 
 uint8_t r2wdEffMode(int16_t thrPm, int16_t strPm) {
   if (telemetry.r2wdEStop) return R2WD_MODE_ESTOP;
+  if (telemetry.ctrlSource == CTRL_JOYSTICK && telemetry.deadmanEngaged && !telemetry.isBrake && !ui.inMenu) {
+    return (telemetry.r2wdTrigMode == R2WD_MODE_SEMI_AUTO) ? R2WD_MODE_SEMI_AUTO : R2WD_MODE_SCURVE;
+  }
   const bool isAutoMode = (telemetry.r2wdMode == R2WD_MODE_SCURVE ||
                            telemetry.r2wdMode == R2WD_MODE_AUTO_MAP ||
                            telemetry.r2wdMode == R2WD_MODE_ROS2_NAV ||
@@ -894,6 +923,12 @@ void send2wdPacket(int16_t thrPm, int16_t strPm, uint8_t s3Flags) {
                           ? (int16_t)constrain(lroundf(telemetry.ctrlRollDeg * 100.0f), -9000L, 9000L)
                           : 0;
   pkt.reserved = telemetry.r2wdRearGuard ? 0u : R2WD_S3_RESV_REAR_GUARD_OFF;
+  if (now < r2wdExplicitModeUntil) {
+    pkt.reserved |= R2WD_S3_RESV_MODE_EXPLICIT;
+  }
+  if (now < r2wdLocalPwmUntil) {
+    pkt.reserved |= R2WD_S3_RESV_PWM_EXPLICIT;
+  }
   pkt.crc16 = rover2wd_crc16((const uint8_t*)&pkt, sizeof(S3ToRoverCmd) - sizeof(uint16_t));
 
   last2wdTxTime = now;
@@ -1063,6 +1098,8 @@ void loadPreferences() {
     telemetry.r2wdInvLeft = firstR2wdV2Migr ? true : prefs.getBool("r2invl", true);
     telemetry.r2wdInvRight = firstR2wdV2Migr ? false : prefs.getBool("r2invr", false);
     telemetry.r2wdRearGuard = prefs.getBool("r2rg", true);
+    uint8_t loadedTrig = prefs.getUChar("r2trig", R2WD_MODE_SCURVE);
+    telemetry.r2wdTrigMode = (loadedTrig == R2WD_MODE_SEMI_AUTO) ? R2WD_MODE_SEMI_AUTO : R2WD_MODE_SCURVE;
     prefs.end();
   }
   if ((firstR2wdInit || firstJogMigr || firstR2wdV2Migr || firstR2wdV3Migr || firstR2wdV4Migr) && prefs.begin("s3remote", false)) {
@@ -1138,6 +1175,7 @@ void savePreferences() {
     prefs.putBool("r2invl", telemetry.r2wdInvLeft);
     prefs.putBool("r2invr", telemetry.r2wdInvRight);
     prefs.putBool("r2rg", telemetry.r2wdRearGuard);
+    prefs.putUChar("r2trig", telemetry.r2wdTrigMode);
     prefs.end();
     Serial.println("[REMOTE] Settings saved to NVS Preferences.");
   }
@@ -1258,6 +1296,7 @@ void handleMenuAction(int act) {
     case ACT_R2WD_MODE:
       r2wdLocalInputAt = millis();
       r2wdModeAuthoritativeUntil = millis() + 1200;
+      r2wdExplicitModeUntil = millis() + 700;
       if (!telemetry.r2wdLinked) r2wdLocalModePending = true;
       haptics.play(FX_CLICK);
       savePreferences();
@@ -1274,6 +1313,7 @@ void handleMenuAction(int act) {
       if (telemetry.r2wdReturnHome) {
         telemetry.r2wdEStop = false;
         r2wdModeAuthoritativeUntil = millis() + 1200;
+        r2wdExplicitModeUntil = millis() + 700;
       }
       haptics.play(FX_CLICK);
       savePreferences();
@@ -1299,6 +1339,10 @@ void handleMenuAction(int act) {
       r2wdScan360Until = millis() + 350;
       haptics.play(FX_DOUBLE_CLICK);
       break;
+    case ACT_R2WD_TRIG_MODE:
+      haptics.play(FX_CLICK);
+      savePreferences();
+      break;
     case ACT_SAVE_SETTINGS: savePreferences(); haptics.play(FX_SUCCESS); break;
     case ACT_EXIT: haptics.play(FX_DOUBLE_CLICK); break;
     default: break;
@@ -1313,7 +1357,7 @@ void handleMenuAction(int act) {
 void setup() {
   Serial.begin(115200);
   delay(100);
-  Serial.println("[REMOTE] Starting Waveshare ESP32-S3 Remote Controller...");
+  Serial.printf("[REMOTE] Starting Waveshare ESP32-S3 Remote (reset_reason=%d)...\n", (int)esp_reset_reason());
 
   // Load persistent user settings
   loadPreferences();
@@ -1479,6 +1523,10 @@ void setup() {
         }
 
         if (connected) {
+          if (!g_s3_wifi_active) {
+            WiFi.setTxPower(WIFI_POWER_11dBm);
+            esp_wifi_set_max_tx_power(44);
+          }
           g_s3_wifi_active = true;
           wifiTrying = false;
           currentWifiCh = (uint8_t)WiFi.channel();
@@ -1692,7 +1740,10 @@ void setup() {
           g_s3_wifi_active = true;
           wifiTryStart = nowMs;
           WiFi.setTxPower(WIFI_POWER_11dBm);
+          esp_wifi_set_max_tx_power(44);
           WiFi.begin(S3_WIFI_SSID, S3_WIFI_PASS);
+          WiFi.setTxPower(WIFI_POWER_11dBm);
+          esp_wifi_set_max_tx_power(44);
           Serial.printf("[MAP-SYNC] Connecting Wi-Fi '%s' for S3 Bridge...\n", S3_WIFI_SSID);
         }
         vTaskDelay(pdMS_TO_TICKS(100));
@@ -2222,6 +2273,7 @@ void loop() {
         }
         r2wdLocalInputAt = now;
         r2wdModeAuthoritativeUntil = now + 1200;
+        r2wdExplicitModeUntil = now + 700;
         if (!telemetry.r2wdLinked) r2wdLocalModePending = true;
         haptics.play(FX_MODE_SWITCH);
         savePreferences();
@@ -2322,6 +2374,7 @@ void loop() {
     telemetry.r2wdEStop = !telemetry.r2wdEStop;
     r2wdLocalInputAt = now;
     r2wdModeAuthoritativeUntil = now + 1200;
+    r2wdExplicitModeUntil = now + 700;
     if (!telemetry.r2wdLinked) r2wdLocalModePending = true;
     if (telemetry.r2wdEStop) {
       telemetry.r2wdReturnHome = false;
@@ -2411,37 +2464,38 @@ void loop() {
         steerDeg = pDeg;
       }
 
-      // Ergonomic deadzone (filters hand tremor) and comfortable wrist tilt range
-      const float DEADBAND_DEG = 9.0f;
-      const float MAX_TILT_DEG = 45.0f;
+      // Comfortable responsive tilt range for 2WD rover vs Mecanum
+      const bool is2wdAir = (telemetry.devMode == DEV_ROVER2WD);
+      const float DEADBAND_DEG = is2wdAir ? 4.0f : 9.0f;
+      const float MAX_TILT_DEG = is2wdAir ? 24.0f : 45.0f;
 
-      // Throttle mapping (Forward / Reverse) with progressive cubic easing (u^3):
+      // Throttle mapping (Forward / Reverse)
       float effThrot = 0.0f;
       if (fabsf(throtDeg) > DEADBAND_DEG) {
         float u = (fabsf(throtDeg) - DEADBAND_DEG) / (MAX_TILT_DEG - DEADBAND_DEG);
         u = constrain(u, 0.0f, 1.0f);
-        float eased = u * u * u;
+        float eased = is2wdAir ? (0.28f + 0.72f * (0.60f * u + 0.40f * u * u)) : (u * u * u);
         effThrot = (throtDeg > 0 ? 1.0f : -1.0f) * eased;
       }
 
-      // Steering / Strafe / Tank Pivot mapping with progressive cubic easing:
+      // Steering / Tank Pivot mapping
       float effTurn = 0.0f;
       if (fabsf(steerDeg) > DEADBAND_DEG) {
         float u = (fabsf(steerDeg) - DEADBAND_DEG) / (MAX_TILT_DEG - DEADBAND_DEG);
         u = constrain(u, 0.0f, 1.0f);
-        float eased = u * u * u;
+        float eased = is2wdAir ? (0.28f + 0.72f * (0.60f * u + 0.40f * u * u)) : (u * u * u);
         effTurn = (steerDeg > 0 ? 1.0f : -1.0f) * eased;
       }
 
       // 2WD uses r2wdMaxPwmPct on rover side rather than hidden Mecanum speedLimit
-      float spdFactor = (telemetry.devMode == DEV_ROVER2WD) ? 1.0f : (telemetry.speedLimit / 100.0f);
+      float spdFactor = is2wdAir ? 1.0f : (telemetry.speedLimit / 100.0f);
       float targetY = effThrot * 100.0f * spdFactor;
       float targetTurn = effTurn * 100.0f * spdFactor;
 
-      float rampUpStep = 24.0f * dtRamp;
-      float rampDownStep = 150.0f * dtRamp;
-      float rampUpTurnStep = 28.0f * dtRamp;
-      float rampDownTurnStep = 150.0f * dtRamp;
+      float rampUpStep = (is2wdAir ? 120.0f : 24.0f) * dtRamp;
+      float rampDownStep = (is2wdAir ? 240.0f : 150.0f) * dtRamp;
+      float rampUpTurnStep = (is2wdAir ? 135.0f : 28.0f) * dtRamp;
+      float rampDownTurnStep = (is2wdAir ? 240.0f : 150.0f) * dtRamp;
 
       if (fabsf(targetY) > fabsf(airRampY)) {
         if (targetY > airRampY) airRampY = min(targetY, airRampY + rampUpStep);
@@ -2474,7 +2528,7 @@ void loop() {
     }
   } else {
     // Standard Analog Joystick Mode (VRx on GPIO 2, VRy on GPIO 4)
-    telemetry.deadmanEngaged = false;
+    telemetry.deadmanEngaged = (telemetry.devMode == DEV_ROVER2WD) && throttleBtn && !ui.inMenu && !telemetry.r2wdEStop && !brakeBtn;
     airRampY = 0.0f;
     airRampTurn = 0.0f;
     lastAirRampTime = now;
@@ -2511,8 +2565,8 @@ void loop() {
     cmdY = constrain((int)roundf(ny * 100.0f) + trimY, -100, 100);
     cmdZ = constrain((int)trimZ, -100, 100);
 
-    // Clean Boost/Deadman Button (IO8): boosts active stick direction, keeps neutral stick at 0
-    if (throttleBtn && (telemetry.devMode == DEV_ROVER || telemetry.devMode == DEV_ROVER2WD)) {
+    // Mecanum boost on IO8 (2WD uses IO8 in normal Joystick mode as Push-to-Auto Trigger!)
+    if (throttleBtn && telemetry.devMode == DEV_ROVER) {
       flags |= FLAG_TURBO;
       float mag = sqrtf(nx * nx + ny * ny);
       if (mag >= 0.08f) {
@@ -2642,29 +2696,35 @@ void loop() {
     static int16_t prev2wdThr = 0, prev2wdStr = 0;
     static uint8_t prev2wdFlags = 0, prev2wdMode = 255, prev2wdTxPwm = 0;
 
+    int16_t stickThrPm = 0;
+    int16_t stickStrPm = 0;
     int16_t thrPm = 0;
     int16_t strPm = 0;
     if (!ui.inMenu && !telemetry.r2wdEStop && !brakeBtn) {
       if (telemetry.ctrlSource == CTRL_AIR_REMOTE) {
-        thrPm = (int16_t)cmdY * 10;
-        strPm = (int16_t)cmdZ * 10;
+        stickThrPm = (int16_t)cmdY * 10;
+        stickStrPm = (int16_t)cmdZ * 10;
       } else {
-        thrPm = (int16_t)cmdY * 10;
-        strPm = (int16_t)cmdX * 10;
+        stickThrPm = (int16_t)cmdY * 10;
+        stickStrPm = (int16_t)cmdX * 10;
       }
-      if (thrPm == 0 && strPm == 0 && now < pcCmdUntilMs) {
+      thrPm = stickThrPm;
+      strPm = stickStrPm;
+      if (stickThrPm != 0 || stickStrPm != 0) {
+        pcCmdUntilMs = 0;
+      } else if (now < pcCmdUntilMs && (telemetry.r2wdMode == R2WD_MODE_MANUAL || telemetry.r2wdMode == R2WD_MODE_SEMI_AUTO)) {
         thrPm = pcCmdThrPm;
         strPm = pcCmdStrPm;
-      } else if (thrPm != 0 || strPm != 0) {
-        pcCmdUntilMs = 0;
       }
+    } else {
+      pcCmdUntilMs = 0;
     }
 
     uint8_t s3Flags = 0;
     if (telemetry.r2wdEStop) s3Flags |= R2WD_S3_FLAG_ESTOP;
     if (throttleBtn) s3Flags |= R2WD_S3_FLAG_DEADMAN_HELD;
     if (telemetry.ctrlSource == CTRL_AIR_REMOTE && telemetry.deadmanEngaged &&
-        !ui.inMenu && !telemetry.r2wdEStop && !brakeBtn && (thrPm != 0 || strPm != 0)) {
+        !ui.inMenu && !telemetry.r2wdEStop && !brakeBtn && (stickThrPm != 0 || stickStrPm != 0)) {
       s3Flags |= R2WD_S3_FLAG_AIR_GESTURE;
     }
     if (now < r2wdScan360Until) s3Flags |= R2WD_S3_FLAG_360_SCAN;
@@ -2676,8 +2736,20 @@ void loop() {
     telemetry.r2wdCmdThrPm = thrPm;
     telemetry.r2wdCmdStrPm = strPm;
 
-    uint8_t effMode = r2wdEffMode(thrPm, strPm);
-    if (!telemetry.r2wdEStop && effMode == R2WD_MODE_MANUAL &&
+    static bool prevPushAutoHeld = false;
+    bool pushAutoHeld = (telemetry.ctrlSource == CTRL_JOYSTICK) && telemetry.deadmanEngaged && !brakeBtn && !ui.inMenu && !telemetry.r2wdEStop;
+    if (pushAutoHeld) {
+      r2wdLocalInputAt = now;
+    }
+    if (pushAutoHeld != prevPushAutoHeld) {
+      prevPushAutoHeld = pushAutoHeld;
+      r2wdLocalInputAt = now;
+      r2wdModeAuthoritativeUntil = now + 750;
+      r2wdExplicitModeUntil = now + 550;
+    }
+
+    uint8_t effMode = r2wdEffMode(stickThrPm, stickStrPm);
+    if (!telemetry.r2wdEStop && !pushAutoHeld && effMode == R2WD_MODE_MANUAL &&
         (telemetry.r2wdMode == R2WD_MODE_SCURVE ||
          telemetry.r2wdMode == R2WD_MODE_AUTO_MAP ||
          telemetry.r2wdMode == R2WD_MODE_ROS2_NAV ||
@@ -2685,12 +2757,14 @@ void loop() {
       telemetry.r2wdMode = R2WD_MODE_MANUAL;
       r2wdLocalInputAt = now;
       r2wdModeAuthoritativeUntil = now + 1200;
+      r2wdExplicitModeUntil = now + 700;
       Serial.println("[2WD] Intentional stick takeover -> MANUAL");
     }
 
     uint8_t txPwm = (now < r2wdLocalPwmUntil) ? telemetry.r2wdMaxPwmPct : 0u;
     bool changed = (abs(thrPm - prev2wdThr) >= 20 || abs(strPm - prev2wdStr) >= 20 ||
-                    s3Flags != prev2wdFlags || effMode != prev2wdMode || txPwm != prev2wdTxPwm);
+                    s3Flags != prev2wdFlags || effMode != prev2wdMode || txPwm != prev2wdTxPwm ||
+                    now < r2wdExplicitModeUntil);
     bool chSettled = (now - lastChanSwitchMs >= 25UL);
     bool preHopQuiet = false;
     if (!telemetry.r2wdLinked && now > 1500) {

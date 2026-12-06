@@ -31,7 +31,7 @@ enum UiAction {
   ACT_CAL_JOY, ACT_CAL_AIR,
   ACT_CAL_LEVEL, ACT_ZERO_YAW,
   ACT_R2WD_MODE, ACT_R2WD_MAX_PWM, ACT_R2WD_SCAN360, ACT_R2WD_RET_HOME, ACT_R2WD_MAG_FUSE,
-  ACT_R2WD_INV_L, ACT_R2WD_INV_R, ACT_R2WD_REAR_GUARD, ACT_R2WD_TOF_VIEW,
+  ACT_R2WD_INV_L, ACT_R2WD_INV_R, ACT_R2WD_REAR_GUARD, ACT_R2WD_TOF_VIEW, ACT_R2WD_TRIG_MODE,
   ACT_UI_THEME, ACT_SAVE_SETTINGS, ACT_EXIT
 };
 
@@ -126,6 +126,7 @@ struct RemoteTelemetry {
   bool r2wdInvLeft = true;               // Left BO motor inverted by default so L+R both drive forward
   bool r2wdInvRight = false;
   bool r2wdRearGuard = true;             // Enable rear collision/cliff reverse stop
+  uint8_t r2wdTrigMode = R2WD_MODE_SCURVE; // IO8 normal-mode hold trigger: S-CURVE (Eyes-Closed) or SEMI-AUTO
   uint8_t r2wdWifiCh = 1;
   uint8_t r2wdStatusFlags = 0;
   int32_t r2wdXmm = 0, r2wdYmm = 0;
@@ -191,7 +192,7 @@ public:
   bool inMenu = false;
   int menuIndex = 0;
   UiView view = VIEW_ATTITUDE;
-  static const int MENU_ITEM_COUNT = 45;
+  static const int MENU_ITEM_COUNT = 46;
 
   void begin();
   void setBacklight(uint8_t percent);

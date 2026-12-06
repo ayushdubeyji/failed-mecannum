@@ -22,6 +22,8 @@ extern "C" {
 #define R2WD_AUX_SENS_CLIFF_REAR   (1u << 4)
 #define R2WD_AUX_FLAG_REAR_STOP    (1u << 5)
 #define R2WD_S3_RESV_REAR_GUARD_OFF (1u << 0)
+#define R2WD_S3_RESV_MODE_EXPLICIT  (1u << 1)
+#define R2WD_S3_RESV_PWM_EXPLICIT   (1u << 2)
 
 typedef enum : uint8_t {
   R2WD_MODE_MANUAL     = 0,
@@ -129,6 +131,7 @@ typedef struct {
 #define R2WD_PC_CMD_360_SCAN       (1u << 1)
 #define R2WD_PC_CMD_ZERO_ODOM      (1u << 2)
 #define R2WD_PC_CMD_USE_MAG        (1u << 4)
+#define R2WD_PC_CMD_EXPLICIT_MODE  (1u << 6)
 
 typedef struct {
   uint8_t  sof0;

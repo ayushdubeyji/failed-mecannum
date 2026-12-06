@@ -53,7 +53,7 @@ static const char *MENU_ITEMS[DisplayUI::MENU_ITEM_COUNT] = {
   "Cal Joystick", "Cal Air Tilt", "Level Rover", "Zero Yaw",
   "2WD Mode", "2WD Max PWM", "2WD 360 Scan", "2WD Ret Home", "2WD Mag Fuse",
   "2WD Inv Left", "2WD Inv Right", "2WD Rear Guard",
-  "Save Settings", "Exit Menu", "2WD ToF View", "UI Theme"
+  "Save Settings", "Exit Menu", "2WD ToF View", "UI Theme", "IO8 Trigger"
 };
 
 void DisplayUI::begin() {
@@ -718,7 +718,7 @@ void DisplayUI::draw2wdMap(const RemoteTelemetry &tm) {
   drawCapsuleBar(fb, rx + 58, 121, 29, 5, rFrac, th.gridDim, rearActive ? (rearStop ? th.danger : thermalRange565(tm.r2wdRearMm, th)) : th.textMuted);
   drawPrintfAA(fb, FONT_MICRO, rx + 6, 130, th.textMuted, ALIGN_LEFT, "PWR %2u%%  %s", tm.r2wdMaxPwmPct, tm.ctrlSource == CTRL_AIR_REMOTE ? "AIR" : "JOY");
 
-  drawTextAA(fb, FONT_MICRO, 120, 144, "SW:PC MAP  |  JOY:MODE  |  IO7:STOP", th.textMuted, ALIGN_CENTER);
+  drawTextAA(fb, FONT_MICRO, 120, 144, "SW:PC MAP  |  JOY:MODE  |  IO7:STOP", th.textSub, ALIGN_CENTER);
 }
 
 void DisplayUI::draw2wdServerMap(const RemoteTelemetry &tm) {
@@ -819,7 +819,7 @@ void DisplayUI::draw2wdDrive(const RemoteTelemetry &tm) {
     drawLineAAClip(fb, cx - hdx, hy + hdy, cx + hdx, hy - hdy, 7, 22, 107, 138, th.accent, 145);
     bx = cx + constrain(effR * 1.32f, -33.0f, 33.0f);
     by = cy - constrain(effP * 1.32f, -33.0f, 33.0f);
-    bool inDeadband = (fabsf(effP) <= 9.0f && fabsf(effR) <= 9.0f);
+    bool inDeadband = (fabsf(effP) <= 4.0f && fabsf(effR) <= 4.0f);
     bubbleCol = tm.r2wdEStop ? th.danger : (tm.deadmanEngaged ? (inDeadband ? th.ok : th.accent) : th.warn);
   } else {
     bx = cx + constrain((tm.r2wdCmdStrPm / 1000.0f) * 33.0f, -33.0f, 33.0f);
@@ -858,7 +858,11 @@ void DisplayUI::draw2wdDrive(const RemoteTelemetry &tm) {
   uint16_t mCol = tm.r2wdEStop ? th.danger : th.accent;
   drawPill(fb, rx, 20, 82, 18, tm.r2wdEStop ? lerp565(th.danger, th.bg, 180) : th.cardSel, mCol,
            tm.r2wdEStop ? "E-STOP" : r2wdModeLabel(tm.r2wdMode), FONT_UI, mCol, mCol);
-  drawPill(fb, 199, 20, 37, 18, th.card, th.border, tm.ctrlSource == CTRL_AIR_REMOTE ? "AIR" : "JOY", FONT_MICRO, th.warn);
+  const char *srcTag = (tm.ctrlSource == CTRL_AIR_REMOTE)
+                         ? (tm.deadmanEngaged ? "AIR*" : "AIR")
+                         : (tm.deadmanEngaged ? "AUTO" : "JOY");
+  uint16_t srcCol = tm.deadmanEngaged ? th.ok : th.warn;
+  drawPill(fb, 199, 20, 37, 18, th.card, th.border, srcTag, FONT_MICRO, srcCol);
 
   drawCard(fb, rx, 41, rw, 101, 5, th, false);
   drawPrintfAA(fb, FONT_MICRO, rx + 7, 46, th.textSub, ALIGN_LEFT, "PIT %+5.1f\x7F", effP);
@@ -884,9 +888,9 @@ void DisplayUI::draw2wdDrive(const RemoteTelemetry &tm) {
   drawPrintfAA(fb, FONT_MICRO, rx + 7, 123, th.accent2, ALIGN_LEFT, "SPD %+5.2f m/s", constrain(tm.r2wdLinMms / 1000.0f, -9.99f, 9.99f));
 
   if (tm.r2wdEStop) {
-    drawPill(fb, 26, 118, 188, 22, lerp565(th.danger, th.bg, 150), th.danger, "E-STOP LATCHED  -  HOLD IO8 TO CLEAR", FONT_MICRO, th.text, th.danger);
+    drawPill(fb, 26, 118, 188, 22, lerp565(th.danger, th.bg, 150), th.danger, "E-STOP LATCHED  -  PRESS IO7 TO CLEAR", FONT_MICRO, th.text, th.danger);
   }
-  drawTextAA(fb, FONT_MICRO, 120, 144, "IO7:E-STOP  |  KNOB:PWM  |  SW:3D RADAR", th.textMuted, ALIGN_CENTER);
+  drawTextAA(fb, FONT_MICRO, 120, 144, "IO7:STOP | IO8:TRIG | KNOB:PWM", th.textSub, ALIGN_CENTER);
 }
 
 void DisplayUI::draw2wdTof3dRays(const RemoteTelemetry &tm, int vx, int vy, int vw, int vh) {
@@ -1068,7 +1072,7 @@ void DisplayUI::draw2wdRadar(const RemoteTelemetry &tm) {
                  radFrontUsOk && tm.r2wdSideLeftMm < R2WD_TOF_INVALID_MM ? "US" : "CLR",
                  radRearOk && tm.r2wdRearMm < R2WD_TOF_INVALID_MM ? "US" : "CLR");
   }
-  drawTextAA(fb, FONT_MICRO, 120, 144, use3d ? "IO7+KNOB:ORBIT  |  IO7+SW:8x8 GRID" : "IO7+SW:3D RAYS  |  SW:SLAM MAP", th.textMuted, ALIGN_CENTER);
+  drawTextAA(fb, FONT_MICRO, 120, 144, use3d ? "IO7+KNOB:ORBIT  |  IO7+SW:8x8 GRID" : "IO7+SW:3D RAYS  |  SW:SLAM MAP", th.textSub, ALIGN_CENTER);
 }
 
 int DisplayUI::getVisibleMenuList(const RemoteTelemetry &tm, int outVis[]) const {
@@ -1079,7 +1083,7 @@ int DisplayUI::getVisibleMenuList(const RemoteTelemetry &tm, int outVis[]) const
   push(0);  // Target Device
   push(44); // UI Theme (prominent right under Target Device!)
   if (tm.devMode == DEV_ROVER2WD) {
-    const int k2wd[] = {33, 43, 34, 38, 39, 40, 35, 36, 37, 13};
+    const int k2wd[] = {33, 45, 43, 34, 38, 39, 40, 35, 36, 37, 13};
     for (int k : k2wd) push(k);
     if (tm.ctrlSource == CTRL_AIR_REMOTE) { push(14); push(21); push(30); }
     push(16); push(17);
@@ -1237,6 +1241,9 @@ void DisplayUI::drawMenu(const RemoteTelemetry &tm) {
         }
         break;
       }
+      case 45:
+        drawTextAA(fb, FONT_BOLD, rx, y + 5, (tm.r2wdTrigMode == R2WD_MODE_SEMI_AUTO) ? "SEMI-AUTO" : "EYES-CLS", th.ok, ALIGN_RIGHT);
+        break;
       default: break;
     }
   }
@@ -1250,13 +1257,21 @@ void DisplayUI::drawMenu(const RemoteTelemetry &tm) {
   }
 }
 
+static inline uint16_t boostBottomCol(uint16_t col, const UiThemePalette &th) {
+  return lerp565(col, th.isLight ? (uint16_t)0x0000 : (uint16_t)0xFFFF, 175);
+}
+
 void DisplayUI::drawStrip(const RemoteTelemetry &tm) {
   uint16_t *fb = canvas ? canvas->getFramebuffer() : nullptr;
   if (!fb || canvas->height() < LCD_HEIGHT) return;
   const UiThemePalette &th = uiTheme(tm.uiTheme);
+  const uint16_t dockBg = th.isLight ? (uint16_t)0xFFFF : (uint16_t)0x0000;
+  const uint16_t dockCard = th.isLight ? rgb565(248, 250, 252) : rgb565(2, 4, 7);
+  const uint16_t dockTextPure = th.isLight ? (uint16_t)0x0000 : (uint16_t)0xFFFF;
 
-  drawHLine(fb, 0, STRIP_Y, FB_W, th.stripDiv, 255);
-  fillRectVGrad(fb, 0, STRIP_Y + 1, FB_W, FB_H - STRIP_Y - 1, th.stripBg, th.bg);
+  drawHLine(fb, 0, STRIP_Y, FB_W, boostBottomCol(th.accent, th), 255);
+  drawHLine(fb, 0, STRIP_Y + 1, FB_W, th.borderHi, 220);
+  fillRectVGrad(fb, 0, STRIP_Y + 2, FB_W, FB_H - STRIP_Y - 2, dockBg, dockBg);
 
   char buf[3][28];
   uint16_t rowCols[3] = {th.text, th.text, th.accent2};
@@ -1271,11 +1286,16 @@ void DisplayUI::drawStrip(const RemoteTelemetry &tm) {
     rowCols[1] = tm.isEStop ? th.danger : (tm.armGripStalled ? th.warn : th.ok);
     railCols[0] = th.warn; railCols[1] = rowCols[1]; railCols[2] = th.accent;
   } else if (tm.devMode == DEV_ROVER2WD) {
+    const uint8_t effDispMode = (!tm.r2wdEStop && tm.ctrlSource == CTRL_JOYSTICK && tm.deadmanEngaged)
+                                    ? tm.r2wdTrigMode
+                                    : tm.r2wdMode;
     const char *stStr = tm.r2wdEStop
                             ? "E-STOP"
-                            : ((tm.r2wdStatusFlags & R2WD_STATUS_360_SPIN_ACTIVE) ? "360SCAN" : r2wdModeLabel(tm.r2wdMode));
+                            : ((tm.r2wdStatusFlags & R2WD_STATUS_360_SPIN_ACTIVE) ? "360SCAN" : r2wdModeLabel(effDispMode));
     const bool tofOk = (tm.r2wdStatusFlags & R2WD_STATUS_TOF_OK) != 0;
-    const char *inTag = (tm.ctrlSource == CTRL_AIR_REMOTE) ? "AIR" : "JOY";
+    const char *inTag = (tm.ctrlSource == CTRL_AIR_REMOTE)
+                            ? (tm.deadmanEngaged ? "AIR*" : "AIR")
+                            : (tm.deadmanEngaged ? "TRIG" : "JOY");
     if (!tm.r2wdLinked) {
       snprintf(buf[0], sizeof buf[0], "2WD WAIT  CH%02u", tm.r2wdWifiCh);
       snprintf(buf[1], sizeof buf[1], "MODE: %-10s", stStr);
@@ -1345,10 +1365,14 @@ void DisplayUI::drawStrip(const RemoteTelemetry &tm) {
 
   for (int i = 0; i < 3; i++) {
     int y = STRIP_Y + 3 + i * 26;
-    fillRoundRectAA(fb, 4, y, 232, 23, 4, th.stripCard, th.bg);
-    drawRoundRectAA(fb, 4, y, 232, 23, 4, th.border, 150);
-    fillRoundRectAA(fb, 6, y + 3, 3, 17, 1, railCols[i], railCols[i]);
-    drawTextAA(fb, FONT_MONO, 15, y + 4, buf[i], rowCols[i], ALIGN_LEFT);
+    uint16_t hiInk = (rowCols[i] == th.text || rowCols[i] == th.textSub) ? dockTextPure : boostBottomCol(rowCols[i], th);
+    uint16_t hiRail = boostBottomCol(railCols[i], th);
+    uint16_t hiRim = lerp565(hiRail, dockTextPure, 70);
+    fillRoundRectAA(fb, 3, y, 234, 24, 4, dockCard, dockBg);
+    drawRoundRectAA(fb, 3, y, 234, 24, 4, hiRim, 255);
+    drawRoundRectAA(fb, 4, y + 1, 232, 22, 3, hiRail, 170);
+    fillRoundRectAA(fb, 6, y + 3, 6, 18, 2, hiRail, hiRail);
+    drawTextAA(fb, FONT_MONO, 16, y + 5, buf[i], hiInk, ALIGN_LEFT);
   }
 }
 
@@ -1470,6 +1494,9 @@ int DisplayUI::menuSelect(RemoteTelemetry &tm) {
     case 44:
       tm.uiTheme = (tm.uiTheme + 1) % THEME_COUNT;
       return ACT_UI_THEME;
+    case 45:
+      tm.r2wdTrigMode = (tm.r2wdTrigMode == R2WD_MODE_SEMI_AUTO) ? R2WD_MODE_SCURVE : R2WD_MODE_SEMI_AUTO;
+      return ACT_R2WD_TRIG_MODE;
   }
   return ACT_NONE;
 }
@@ -1542,6 +1569,9 @@ int DisplayUI::menuAdjust(RemoteTelemetry &tm, int dir) {
     case 44:
       tm.uiTheme = (tm.uiTheme + (dir > 0 ? 1 : THEME_COUNT - 1)) % THEME_COUNT;
       return ACT_UI_THEME;
+    case 45:
+      tm.r2wdTrigMode = (tm.r2wdTrigMode == R2WD_MODE_SEMI_AUTO) ? R2WD_MODE_SCURVE : R2WD_MODE_SEMI_AUTO;
+      return ACT_R2WD_TRIG_MODE;
     default: break;
   }
   return ACT_NONE;
