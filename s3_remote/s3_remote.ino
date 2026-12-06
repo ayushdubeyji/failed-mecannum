@@ -46,6 +46,10 @@ uint8_t currentWifiCh = 1;
 unsigned long r2wdModeAuthoritativeUntil = 0;
 unsigned long r2wdLocalPwmUntil = 0;
 unsigned long r2wdLocalMagUntil = 0;
+unsigned long r2wdLocalInputAt = 0;
+uint8_t prevPcRelayMode = 255;
+bool prevPcRelayEstop = false;
+bool prevPcRelayInit = false;
 bool r2wdLocalModePending = false;
 bool r2wdLocalPwmPending = false;
 unsigned long lastChanSwitchMs = 0;
@@ -477,21 +481,30 @@ static void drainPendingPcCommands(unsigned long now) {
     r2wdLocalMagUntil = now + 1200UL;
   }
   if (doCmd) {
-    if ((cmd.cmd_flags & R2WD_PC_CMD_ESTOP) || cmd.mode == R2WD_MODE_ESTOP) {
-      telemetry.r2wdEStop = true;
-      telemetry.r2wdReturnHome = false;
-      pcCmdThrPm = 0;
-      pcCmdStrPm = 0;
-      pcCmdUntilMs = 0;
-      r2wdModeAuthoritativeUntil = now + 900UL;
-    } else {
-      telemetry.r2wdEStop = false;
-      telemetry.r2wdReturnHome = false;
-      if (cmd.mode <= R2WD_MODE_AUTO_MAP && cmd.mode != telemetry.r2wdMode) {
+    const bool pcEstopNow = ((cmd.cmd_flags & R2WD_PC_CMD_ESTOP) != 0) || (cmd.mode == R2WD_MODE_ESTOP);
+    const bool pcEstopEdge = (!prevPcRelayInit && pcEstopNow) || (prevPcRelayInit && pcEstopNow != prevPcRelayEstop);
+    const bool pcModeEdge = (!prevPcRelayInit) || (cmd.mode != prevPcRelayMode);
+    const bool s3JustTouched = (r2wdLocalInputAt != 0) && ((now - r2wdLocalInputAt) < 1500UL);
+    prevPcRelayMode = cmd.mode;
+    prevPcRelayEstop = pcEstopNow;
+    prevPcRelayInit = true;
+
+    if (pcEstopNow) {
+      if (pcEstopEdge && !s3JustTouched) {
+        telemetry.r2wdEStop = true;
+        telemetry.r2wdReturnHome = false;
+        pcCmdThrPm = 0;
+        pcCmdStrPm = 0;
+        pcCmdUntilMs = 0;
+        r2wdModeAuthoritativeUntil = now + 900UL;
+      }
+    } else if (!s3JustTouched) {
+      if (pcEstopEdge) telemetry.r2wdEStop = false;
+      if (pcModeEdge && cmd.mode <= R2WD_MODE_AUTO_MAP && cmd.mode != telemetry.r2wdMode) {
+        telemetry.r2wdEStop = false;
+        telemetry.r2wdReturnHome = false;
         telemetry.r2wdMode = cmd.mode;
         r2wdModeAuthoritativeUntil = now + 1200UL;
-      } else {
-        r2wdModeAuthoritativeUntil = max(r2wdModeAuthoritativeUntil, now + 600UL);
       }
       if (cmd.cmd_flags & R2WD_PC_CMD_360_SCAN) {
         r2wdScan360Until = now + 900UL;
@@ -611,6 +624,7 @@ void processEspNowRxQueue(unsigned long now) {
 
       if (r2wdLocalModePending) {
         r2wdLocalModePending = false;
+        r2wdLocalInputAt = now;
         r2wdModeAuthoritativeUntil = now + 1200;
       }
       if (r2wdLocalPwmPending) {
@@ -1217,18 +1231,21 @@ void handleMenuAction(int act) {
     case ACT_CAL_LEVEL: sendPacket(PKT_CALIB, 0, 0, 0, CAL_LEVEL, 0); break;
     case ACT_ZERO_YAW: localYaw = 0.0f; sendPacket(PKT_HEADING_RESET, 0, 0, 0, 0, 0); break;
     case ACT_R2WD_MODE:
+      r2wdLocalInputAt = millis();
       r2wdModeAuthoritativeUntil = millis() + 1200;
       if (!telemetry.r2wdLinked) r2wdLocalModePending = true;
       haptics.play(FX_CLICK);
       savePreferences();
       break;
     case ACT_R2WD_MAX_PWM:
+      r2wdLocalInputAt = millis();
       r2wdLocalPwmUntil = millis() + 800;
       if (!telemetry.r2wdLinked) r2wdLocalPwmPending = true;
       haptics.play(FX_CLICK);
       savePreferences();
       break;
     case ACT_R2WD_RET_HOME:
+      r2wdLocalInputAt = millis();
       if (telemetry.r2wdReturnHome) {
         telemetry.r2wdEStop = false;
         r2wdModeAuthoritativeUntil = millis() + 1200;
@@ -1237,6 +1254,7 @@ void handleMenuAction(int act) {
       savePreferences();
       break;
     case ACT_R2WD_MAG_FUSE:
+      r2wdLocalInputAt = millis();
       r2wdLocalMagUntil = millis() + 1200;
       haptics.play(FX_CLICK);
       savePreferences();
@@ -1244,6 +1262,7 @@ void handleMenuAction(int act) {
     case ACT_R2WD_INV_L:
     case ACT_R2WD_INV_R:
     case ACT_R2WD_REAR_GUARD:
+      r2wdLocalInputAt = millis();
       haptics.play(FX_CLICK);
       savePreferences();
       break;
@@ -1251,6 +1270,7 @@ void handleMenuAction(int act) {
       haptics.play(FX_CLICK);
       break;
     case ACT_R2WD_SCAN360:
+      r2wdLocalInputAt = millis();
       r2wdScan360Until = millis() + 350;
       haptics.play(FX_DOUBLE_CLICK);
       break;
@@ -2170,6 +2190,7 @@ void loop() {
           case R2WD_MODE_ROS2_NAV:  telemetry.r2wdMode = R2WD_MODE_TABLE; break;
           default:                  telemetry.r2wdMode = R2WD_MODE_MANUAL; break;
         }
+        r2wdLocalInputAt = now;
         r2wdModeAuthoritativeUntil = now + 1200;
         if (!telemetry.r2wdLinked) r2wdLocalModePending = true;
         haptics.play(FX_MODE_SWITCH);
@@ -2269,6 +2290,7 @@ void loop() {
   }
   if (!brakeBtn && lastBrakeState && telemetry.devMode == DEV_ROVER2WD && !btn7SawChord && !ui.inMenu) {
     telemetry.r2wdEStop = !telemetry.r2wdEStop;
+    r2wdLocalInputAt = now;
     r2wdModeAuthoritativeUntil = now + 1200;
     if (!telemetry.r2wdLinked) r2wdLocalModePending = true;
     if (telemetry.r2wdEStop) {
@@ -2631,6 +2653,7 @@ void loop() {
          telemetry.r2wdMode == R2WD_MODE_ROS2_NAV ||
          telemetry.r2wdMode == R2WD_MODE_TABLE)) {
       telemetry.r2wdMode = R2WD_MODE_MANUAL;
+      r2wdLocalInputAt = now;
       r2wdModeAuthoritativeUntil = now + 1200;
       Serial.println("[2WD] Intentional stick takeover -> MANUAL");
     }
