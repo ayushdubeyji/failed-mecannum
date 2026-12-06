@@ -7,11 +7,11 @@ from PIL import Image, ImageDraw, ImageFont
 OUT_HDR = Path(r"C:\Users\dell\Desktop\rover\s3_remote\ui_fonts.h")
 
 FONTS = [
-    ("FONT_MICRO", r"C:\Windows\Fonts\bahnschrift.ttf", 10),
-    ("FONT_UI", r"C:\Windows\Fonts\bahnschrift.ttf", 12),
-    ("FONT_BOLD", r"C:\Windows\Fonts\segoeuib.ttf", 13),
+    ("FONT_MICRO", r"C:\Windows\Fonts\segoeuib.ttf", 10),
+    ("FONT_UI", r"C:\Windows\Fonts\segoeuib.ttf", 12),
+    ("FONT_BOLD", r"C:\Windows\Fonts\segoeuib.ttf", 14),
     ("FONT_MONO", r"C:\Windows\Fonts\consolab.ttf", 15),
-    ("FONT_HERO", r"C:\Windows\Fonts\segoeuib.ttf", 20),
+    ("FONT_HERO", r"C:\Windows\Fonts\segoeuib.ttf", 19),
 ]
 
 FIRST_CH = 0x20
@@ -56,6 +56,15 @@ def pack_font(name: str, ttf_path: str, px_size: int) -> tuple[str, int]:
         for r in range(gh):
             for c in range(gw):
                 v = px_data[bx0 + c, by0 + r]
+                if px_size <= 13:
+                    if v < 40:
+                        v = 0
+                    elif v >= 155:
+                        v = 255
+                    else:
+                        v = int(round(((v - 40) / 115.0) * 255.0))
+                else:
+                    v = int(round(((v / 255.0) ** 0.75) * 255.0)) if v > 18 else 0
                 q = (v + 8) // 17  # 0..15 quantized 4-bit alpha
                 if q > 15:
                     q = 15

@@ -69,7 +69,7 @@ void DisplayUI::begin() {
   bus = new Arduino_ESP32SPI(LCD_DC_PIN, GFX_NOT_DEFINED, LCD_SCLK_PIN, LCD_MOSI_PIN);
   // Rotation 2 (180 deg): damaged top 8 mm becomes the bottom dock (y >= 156).
   tft = new Arduino_ST7789(bus, LCD_RST_PIN, 2, true, LCD_WIDTH, LCD_HEIGHT, 0, 0, 0, 80);
-  tft->begin(80000000);
+  tft->begin(40000000);
   tft->invertDisplay(false);
 
   canvas = new Arduino_Canvas(LCD_WIDTH, LCD_HEIGHT, tft, 0, 0);
@@ -1200,8 +1200,8 @@ void DisplayUI::drawMenu(const RemoteTelemetry &tm) {
         break;
       }
       case 27: {
-        const char *pinNames[3] = {"Auto", "IO10", "IO17"};
-        drawTextAA(fb, FONT_UI, rx, y + 6, pinNames[tm.encDtPin % 3], th.warn, ALIGN_RIGHT);
+        const char *pinNames[4] = {"Auto", "IO10", "IO17", "10+15"};
+        drawTextAA(fb, FONT_UI, rx, y + 6, pinNames[tm.encDtPin % 4], th.warn, ALIGN_RIGHT);
         break;
       }
       case 28: {
@@ -1445,7 +1445,7 @@ int DisplayUI::menuSelect(RemoteTelemetry &tm) {
     case 24: tm.hapticStrength = (tm.hapticStrength >= 100) ? 0 : tm.hapticStrength + 10; return ACT_HAPTIC_STR;
     case 25: tm.encMode = (tm.encMode + 1) % 3; return ACT_ENC_MODE;
     case 26: tm.encRepeat = (tm.encRepeat + 1) % 4; return ACT_ENC_REPEAT;
-    case 27: tm.encDtPin = (tm.encDtPin + 1) % 3; return ACT_ENC_PIN;
+    case 27: tm.encDtPin = (tm.encDtPin + 1) % 4; return ACT_ENC_PIN;
     case 28: tm.encSens = (tm.encSens + 1) % 3; return ACT_ENC_SENS;
     case 29: return ACT_CAL_JOY;
     case 30: return ACT_CAL_AIR;
@@ -1525,7 +1525,7 @@ int DisplayUI::menuAdjust(RemoteTelemetry &tm, int dir) {
     case 24: tm.hapticStrength = constrain((int)tm.hapticStrength + dir * 10, 0, 100); return ACT_HAPTIC_STR;
     case 25: tm.encMode = (tm.encMode + (dir > 0 ? 1 : 2)) % 3; return ACT_ENC_MODE;
     case 26: tm.encRepeat = (tm.encRepeat + (dir > 0 ? 1 : 3)) % 4; return ACT_ENC_REPEAT;
-    case 27: tm.encDtPin = (tm.encDtPin + (dir > 0 ? 1 : 2)) % 3; return ACT_ENC_PIN;
+    case 27: tm.encDtPin = (tm.encDtPin + (dir > 0 ? 1 : 3)) % 4; return ACT_ENC_PIN;
     case 28: tm.encSens = (tm.encSens + (dir > 0 ? 1 : 2)) % 3; return ACT_ENC_SENS;
     case 33:
       tm.r2wdMode = r2wdModeStep(tm.r2wdMode, dir);

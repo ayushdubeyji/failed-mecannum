@@ -21,15 +21,11 @@ enum TextAlign : uint8_t {
 inline uint16_t blend565(uint16_t bg, uint16_t fg, uint8_t a8) {
   if (a8 == 0) return bg;
   if (a8 == 255) return fg;
-  const uint32_t rb_bg = bg & 0xF81Fu;
-  const uint32_t g_bg = bg & 0x07E0u;
-  const uint32_t rb_fg = fg & 0xF81Fu;
-  const uint32_t g_fg = fg & 0x07E0u;
-  const uint32_t a = a8;
-  const uint32_t ia = 255u - a;
-  const uint32_t rb = ((rb_fg * a + rb_bg * ia + 0x00800080u) >> 8) & 0xF81Fu;
-  const uint32_t g = ((g_fg * a + g_bg * ia + 0x00004000u) >> 8) & 0x07E0u;
-  return (uint16_t)(rb | g);
+  const uint32_t ia = 255u - a8;
+  const uint32_t r = ((uint32_t)((fg >> 11) & 31u) * a8 + (uint32_t)((bg >> 11) & 31u) * ia + 127u) / 255u;
+  const uint32_t g = ((uint32_t)((fg >> 5) & 63u) * a8 + (uint32_t)((bg >> 5) & 63u) * ia + 127u) / 255u;
+  const uint32_t b = ((uint32_t)(fg & 31u) * a8 + (uint32_t)(bg & 31u) * ia + 127u) / 255u;
+  return (uint16_t)((r << 11) | (g << 5) | b);
 }
 
 inline void putPx(uint16_t *fb, int x, int y, uint16_t col) {

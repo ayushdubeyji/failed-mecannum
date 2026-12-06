@@ -110,6 +110,7 @@ volatile uint32_t encDtFallHits = 0;
 volatile uint32_t jogLastActivityUs = 0;
 volatile uint32_t jogDeflectStartUs = 0;
 volatile uint32_t jogLastRepeatUs = 0;
+volatile uint8_t activeClkPinDetected = ENC_CLK_PIN;
 volatile uint8_t activeDtPinDetected = ENC_DT_PIN;
 volatile bool encDtSeenHigh = false;
 static uint8_t qdecLastPinState = 0x03;
@@ -126,6 +127,19 @@ static const int8_t qdec_table[16] = {
    0,  1, -1,  0
 };
 
+static inline uint8_t IRAM_ATTR readActiveClk(uint32_t gpio_in) {
+  if (telemetry.encDtPin == 3) {
+    return (gpio_in >> ENC_CLK_ALT_PIN) & 1;
+  }
+  if (telemetry.encDtPin == 1 || telemetry.encDtPin == 2) {
+    return (gpio_in >> ENC_CLK_PIN) & 1;
+  }
+  uint8_t c16 = (gpio_in >> ENC_CLK_PIN) & 1;
+  uint8_t c15 = (gpio_in >> ENC_CLK_ALT_PIN) & 1;
+  if (c15 == 0) activeClkPinDetected = ENC_CLK_ALT_PIN;
+  return c16 & c15;
+}
+
 static inline uint8_t IRAM_ATTR readActiveDt(uint32_t gpio_in) {
   uint8_t pin = activeDtPinDetected;
   return (gpio_in >> pin) & 1;
@@ -134,11 +148,18 @@ static inline uint8_t IRAM_ATTR readActiveDt(uint32_t gpio_in) {
 void resolveActiveDtPin() {
   uint8_t raw17 = digitalRead(ENC_DT_PIN);
   uint8_t raw10 = digitalRead(ENC_DT_ALT_PIN);
-  if (telemetry.encDtPin == 1) {
+  uint8_t raw15 = digitalRead(ENC_CLK_ALT_PIN);
+  if (telemetry.encDtPin == 3) {
+    activeClkPinDetected = ENC_CLK_ALT_PIN;
+    activeDtPinDetected = ENC_DT_ALT_PIN;
+  } else if (telemetry.encDtPin == 1) {
+    activeClkPinDetected = ENC_CLK_PIN;
     activeDtPinDetected = ENC_DT_ALT_PIN;
   } else if (telemetry.encDtPin == 2) {
+    activeClkPinDetected = ENC_CLK_PIN;
     activeDtPinDetected = ENC_DT_PIN;
   } else {
+    activeClkPinDetected = (raw15 == LOW) ? ENC_CLK_ALT_PIN : ENC_CLK_PIN;
     if (raw17 == HIGH) {
       activeDtPinDetected = ENC_DT_PIN;
     } else if (raw10 == HIGH) {
@@ -148,7 +169,7 @@ void resolveActiveDtPin() {
       activeDtPinDetected = ENC_DT_PIN;
     }
   }
-  uint8_t curClk = digitalRead(ENC_CLK_PIN) & 1;
+  uint8_t curClk = digitalRead(activeClkPinDetected) & 1;
   uint8_t curDt = digitalRead(activeDtPinDetected) & 1;
   portENTER_CRITICAL(&encMux);
   encDtSeenHigh = (curDt == HIGH);
@@ -171,7 +192,7 @@ void resolveActiveDtPin() {
 
 static void IRAM_ATTR processEncoderLocked() {
   uint32_t gpio_in = GPIO.in;
-  uint8_t clk = (gpio_in >> ENC_CLK_PIN) & 1;
+  uint8_t clk = readActiveClk(gpio_in);
   uint8_t dt = readActiveDt(gpio_in);
 
   encLastClk = clk;
@@ -238,7 +259,7 @@ void IRAM_ATTR processEncoder() {
 }
 
 void pollJogEncoder(uint32_t curGpio, uint32_t nowUs) {
-  uint8_t clk = (curGpio >> ENC_CLK_PIN) & 1;
+  uint8_t clk = readActiveClk(curGpio);
   uint8_t dt = readActiveDt(curGpio);
   telemetry.encRawClk = clk;
   telemetry.encRawDt = dt;
@@ -1301,6 +1322,7 @@ void setup() {
   // Setup I/O pins
   pinMode(JOY_SW_PIN, INPUT_PULLUP);
   pinMode(ENC_CLK_PIN, INPUT_PULLUP);
+  pinMode(ENC_CLK_ALT_PIN, INPUT_PULLUP);
   pinMode(ENC_DT_PIN, INPUT_PULLUP);
   pinMode(ENC_DT_ALT_PIN, INPUT_PULLUP);
   pinMode(ENC_SW_PIN, INPUT_PULLUP);
@@ -1310,6 +1332,7 @@ void setup() {
 
   // Force hardware internal pullup registers
   gpio_set_pull_mode((gpio_num_t)ENC_CLK_PIN, GPIO_PULLUP_ONLY);
+  gpio_set_pull_mode((gpio_num_t)ENC_CLK_ALT_PIN, GPIO_PULLUP_ONLY);
   gpio_set_pull_mode((gpio_num_t)ENC_DT_PIN, GPIO_PULLUP_ONLY);
   gpio_set_pull_mode((gpio_num_t)ENC_DT_ALT_PIN, GPIO_PULLUP_ONLY);
   gpio_set_pull_mode((gpio_num_t)ENC_SW_PIN, GPIO_PULLUP_ONLY);
@@ -1317,8 +1340,9 @@ void setup() {
   gpio_set_pull_mode((gpio_num_t)BTN_BRAKE_PIN, GPIO_PULLUP_ONLY);
   delay(10);
   resolveActiveDtPin();
-  // Attach encoder ISRs to CLK (IO16) and both DT (IO17) & DT_ALT (IO10)
+  // Attach encoder ISRs to CLK (IO16 & IO15) and both DT (IO17 & IO10)
   attachInterrupt(digitalPinToInterrupt(ENC_CLK_PIN), onClkISR, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(ENC_CLK_ALT_PIN), onClkISR, CHANGE);
   attachInterrupt(digitalPinToInterrupt(ENC_DT_PIN), onDtISR, CHANGE);
   attachInterrupt(digitalPinToInterrupt(ENC_DT_ALT_PIN), onDtISR, CHANGE);
 
@@ -1919,7 +1943,9 @@ void loop() {
   }
   uint32_t nowUs = micros();
   uint32_t curGpio = GPIO.in;
-  int rawClk  = (curGpio >> ENC_CLK_PIN) & 1;
+  int rawClk  = readActiveClk(curGpio);
+  int rawClk16 = (curGpio >> ENC_CLK_PIN) & 1;
+  int rawClk15 = (curGpio >> ENC_CLK_ALT_PIN) & 1;
   int rawDt17 = (curGpio >> ENC_DT_PIN) & 1;
   int rawDt10 = (curGpio >> ENC_DT_ALT_PIN) & 1;
   int rawSw   = (curGpio >> ENC_SW_PIN) & 1;
@@ -2013,8 +2039,8 @@ void loop() {
   if (now - lastEncDiag >= 1000) {
     lastEncDiag = now;
     const char* mStr = (telemetry.encMode == 0 ? "Jog/Spring" : (telemetry.encMode == 1 ? "3-Way Sw" : "Cont"));
-    Serial.printf("[ENC] Diagnostic: CLK(16):%d DT(17):%d DT_ALT(10):%d SW(18):%d | Active:IO%u dtHigh:%u Mode:%s JogSt:%d Armed:%u | Steps:%ld | Hits:%lu (ClkF:%lu DtF:%lu)\n",
-                  rawClk, rawDt17, rawDt10, rawSw, activeDtPinDetected, encDtSeenHigh ? 1u : 0u,
+    Serial.printf("[ENC] Diagnostic: CLK(16):%d ALT15:%d DT(17):%d DT_ALT(10):%d SW(18):%d | Active:IO%u+IO%u dtHigh:%u Mode:%s JogSt:%d Armed:%u | Steps:%ld | Hits:%lu (ClkF:%lu DtF:%lu)\n",
+                  rawClk16, rawClk15, rawDt17, rawDt10, rawSw, activeClkPinDetected, activeDtPinDetected, encDtSeenHigh ? 1u : 0u,
                   mStr, jogState, jogArmed ? 1u : 0u, (long)encTotalSteps, (unsigned long)encRawHits,
                   (unsigned long)encClkFallHits, (unsigned long)encDtFallHits);
     if (rawDt17 == 0 && activeDtPinDetected == ENC_DT_PIN && !encDtSeenHigh) {

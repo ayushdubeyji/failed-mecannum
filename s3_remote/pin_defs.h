@@ -22,6 +22,7 @@
 
 // --- Rotary Encoder (Header P1) ---
 #define ENC_CLK_PIN     16   // P1 Pin 4  (Encoder Phase A - onboard 4.7k pullup)
+#define ENC_CLK_ALT_PIN 15   // P2 Pin 7  (Encoder Phase A/B Alternate - Clean spare GPIO, pairs with IO10!)
 #define ENC_DT_PIN      17   // P1 Pin 5  (Encoder Phase B - onboard 10k pulldown R6; needs ext 1k-2.2k pullup or IO10)
 #define ENC_DT_ALT_PIN  10   // P1 Pin 10 (Encoder Phase B Alternate - Clean GPIO without onboard pulldown)
 #define ENC_SW_PIN      18   // P1 Pin 6  (Encoder Push Switch, Active LOW)

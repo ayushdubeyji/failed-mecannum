@@ -140,11 +140,12 @@ inline const UiThemePalette &uiTheme(uint8_t idx) {
 }
 
 inline uint16_t lerp565(uint16_t c0, uint16_t c1, uint8_t t8) {
-  int r0 = (c0 >> 11) & 31, g0 = (c0 >> 5) & 63, b0 = c0 & 31;
-  int r1 = (c1 >> 11) & 31, g1 = (c1 >> 5) & 63, b1 = c1 & 31;
-  int r = r0 + (((r1 - r0) * t8 + 127) >> 8);
-  int g = g0 + (((g1 - g0) * t8 + 127) >> 8);
-  int b = b0 + (((b1 - b0) * t8 + 127) >> 8);
+  if (t8 == 0) return c0;
+  if (t8 == 255) return c1;
+  uint32_t it = 255u - t8;
+  uint32_t r = ((uint32_t)((c0 >> 11) & 31u) * it + (uint32_t)((c1 >> 11) & 31u) * t8 + 127u) / 255u;
+  uint32_t g = ((uint32_t)((c0 >> 5) & 63u) * it + (uint32_t)((c1 >> 5) & 63u) * t8 + 127u) / 255u;
+  uint32_t b = ((uint32_t)(c0 & 31u) * it + (uint32_t)(c1 & 31u) * t8 + 127u) / 255u;
   return (uint16_t)((r << 11) | (g << 5) | b);
 }
 
