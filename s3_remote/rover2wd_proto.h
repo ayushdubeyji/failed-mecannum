@@ -33,6 +33,7 @@ typedef enum : uint8_t {
   R2WD_MODE_BENCH      = 4,
   R2WD_MODE_TABLE      = 5,
   R2WD_MODE_AUTO_MAP   = 6,
+  R2WD_MODE_ANIMAL     = 7,
   R2WD_MODE_ESTOP      = 255
 } R2WDMode;
 

@@ -17,15 +17,15 @@ static const char *AUTO_STATE_WORDS[12] = {
 static const char *AIR_AXIS_NAMES[6] = {"Std P/R", "Swap R/P", "Inv Pit", "Inv Rol", "Inv Both", "Swap Inv"};
 static const char *DEV_NAMES[DEV_COUNT] = {"MECANUM", "ARM 6-DOF", "2WD ROVER"};
 static const char *R2WD_MODE_NAMES[4] = {"MANUAL", "S-CURVE", "EYES-CLS", "AUTO-NAV"};
-static const uint8_t R2WD_MODE_CYCLE[6] = {
+static const uint8_t R2WD_MODE_CYCLE[7] = {
   R2WD_MODE_MANUAL, R2WD_MODE_SCURVE, R2WD_MODE_AUTO_MAP,
-  R2WD_MODE_SEMI_AUTO, R2WD_MODE_ROS2_NAV, R2WD_MODE_TABLE
+  R2WD_MODE_SEMI_AUTO, R2WD_MODE_ROS2_NAV, R2WD_MODE_TABLE, R2WD_MODE_ANIMAL
 };
 
 static uint8_t r2wdModeStep(uint8_t mode, int dir) {
   int idx = 0;
-  for (int i = 0; i < 6; i++) if (R2WD_MODE_CYCLE[i] == mode) idx = i;
-  idx = (idx + (dir > 0 ? 1 : 5)) % 6;
+  for (int i = 0; i < 7; i++) if (R2WD_MODE_CYCLE[i] == mode) idx = i;
+  idx = (idx + (dir > 0 ? 1 : 6)) % 7;
   return R2WD_MODE_CYCLE[idx];
 }
 
@@ -38,6 +38,7 @@ static const char *ARM_CLAW_MODE_NAMES[3] = {"180 POS", "360 CONT", "360 STOP"};
 static const char *r2wdModeLabel(uint8_t mode) {
   if (mode == R2WD_MODE_TABLE) return "TABLE";
   if (mode == R2WD_MODE_AUTO_MAP) return "AUTO MAP";
+  if (mode == R2WD_MODE_ANIMAL) return "ANIMAL";
   if (mode == R2WD_MODE_ROS2_NAV) return "ROS2 NAV";
   if (mode == R2WD_MODE_SEMI_AUTO) return "SEMI-AUTO";
   return (mode < 4) ? R2WD_MODE_NAMES[mode] : (mode == R2WD_MODE_ESTOP ? "E-STOP" : "BENCH");
@@ -681,7 +682,8 @@ void DisplayUI::draw2wdMap(const RemoteTelemetry &tm) {
   // Right Telemetry Column (x=144..236)
   const int rx = 144, rw = 92;
   uint16_t mCol = tm.r2wdEStop ? th.danger
-                : ((tm.r2wdMode == R2WD_MODE_AUTO_MAP || tm.r2wdMode == R2WD_MODE_SEMI_AUTO) ? th.accent : th.warn);
+                : (tm.r2wdMode == R2WD_MODE_ANIMAL ? th.ok
+                   : ((tm.r2wdMode == R2WD_MODE_AUTO_MAP || tm.r2wdMode == R2WD_MODE_SEMI_AUTO) ? th.accent : th.warn));
   drawPill(fb, rx, 20, rw, 19, tm.r2wdEStop ? lerp565(th.danger, th.bg, 180) : th.cardSel,
            mCol, tm.r2wdEStop ? "E-STOP" : r2wdModeLabel(tm.r2wdMode), FONT_UI, mCol, mCol);
 
@@ -768,7 +770,7 @@ void DisplayUI::draw2wdServerMap(const RemoteTelemetry &tm) {
   }
 
   const int rx = 140, rw = 96;
-  uint16_t mCol = tm.r2wdEStop ? th.danger : ((tm.r2wdMode == R2WD_MODE_AUTO_MAP) ? th.accent : th.warn);
+  uint16_t mCol = tm.r2wdEStop ? th.danger : (tm.r2wdMode == R2WD_MODE_ANIMAL ? th.ok : ((tm.r2wdMode == R2WD_MODE_AUTO_MAP) ? th.accent : th.warn));
   drawPill(fb, rx, 20, rw, 19, tm.r2wdEStop ? lerp565(th.danger, th.bg, 180) : th.cardSel,
            mCol, tm.r2wdEStop ? "E-STOP" : r2wdModeLabel(tm.r2wdMode), FONT_UI, mCol, mCol);
 

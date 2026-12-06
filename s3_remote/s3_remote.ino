@@ -534,7 +534,7 @@ static void drainPendingPcCommands(unsigned long now) {
         }
       } else {
         if (pcEstopEdge || (pcExplicitFlag && telemetry.r2wdEStop)) telemetry.r2wdEStop = false;
-        if (pcModeEdge && cmd.mode <= R2WD_MODE_AUTO_MAP && cmd.mode != telemetry.r2wdMode) {
+        if (pcModeEdge && cmd.mode <= R2WD_MODE_ANIMAL && cmd.mode != telemetry.r2wdMode) {
           telemetry.r2wdEStop = false;
           telemetry.r2wdReturnHome = false;
           telemetry.r2wdMode = cmd.mode;
@@ -894,7 +894,8 @@ uint8_t r2wdEffMode(int16_t thrPm, int16_t strPm) {
   const bool isAutoMode = (telemetry.r2wdMode == R2WD_MODE_SCURVE ||
                            telemetry.r2wdMode == R2WD_MODE_AUTO_MAP ||
                            telemetry.r2wdMode == R2WD_MODE_ROS2_NAV ||
-                           telemetry.r2wdMode == R2WD_MODE_TABLE);
+                           telemetry.r2wdMode == R2WD_MODE_TABLE ||
+                           telemetry.r2wdMode == R2WD_MODE_ANIMAL);
   if (isAutoMode && !ui.inMenu && !telemetry.isBrake &&
       (abs(thrPm) > 180 || abs(strPm) > 180)) {
     return R2WD_MODE_MANUAL;
@@ -1090,7 +1091,7 @@ void loadPreferences() {
     telemetry.armClawMode = prefs.getUChar("acmod", 1);
     telemetry.armClawStrokeMs = prefs.getUShort("acstr", 480);
     telemetry.r2wdMode = firstR2wdV2Migr ? R2WD_MODE_MANUAL : prefs.getUChar("r2mod", R2WD_MODE_MANUAL);
-    if (telemetry.r2wdMode > R2WD_MODE_AUTO_MAP || telemetry.r2wdMode == R2WD_MODE_BENCH) telemetry.r2wdMode = R2WD_MODE_MANUAL;
+    if (telemetry.r2wdMode > R2WD_MODE_ANIMAL || telemetry.r2wdMode == R2WD_MODE_BENCH) telemetry.r2wdMode = R2WD_MODE_MANUAL;
     uint8_t loadedPwm = prefs.getUChar("r2pwm", 85);
     if (firstR2wdV4Migr && loadedPwm <= 72) loadedPwm = 85;
     telemetry.r2wdMaxPwmPct = constrain(loadedPwm, (uint8_t)15, (uint8_t)95);
@@ -2269,6 +2270,7 @@ void loop() {
           case R2WD_MODE_AUTO_MAP:  telemetry.r2wdMode = R2WD_MODE_SEMI_AUTO; break;
           case R2WD_MODE_SEMI_AUTO: telemetry.r2wdMode = R2WD_MODE_ROS2_NAV; break;
           case R2WD_MODE_ROS2_NAV:  telemetry.r2wdMode = R2WD_MODE_TABLE; break;
+          case R2WD_MODE_TABLE:     telemetry.r2wdMode = R2WD_MODE_ANIMAL; break;
           default:                  telemetry.r2wdMode = R2WD_MODE_MANUAL; break;
         }
         r2wdLocalInputAt = now;
@@ -2753,7 +2755,8 @@ void loop() {
         (telemetry.r2wdMode == R2WD_MODE_SCURVE ||
          telemetry.r2wdMode == R2WD_MODE_AUTO_MAP ||
          telemetry.r2wdMode == R2WD_MODE_ROS2_NAV ||
-         telemetry.r2wdMode == R2WD_MODE_TABLE)) {
+         telemetry.r2wdMode == R2WD_MODE_TABLE ||
+         telemetry.r2wdMode == R2WD_MODE_ANIMAL)) {
       telemetry.r2wdMode = R2WD_MODE_MANUAL;
       r2wdLocalInputAt = now;
       r2wdModeAuthoritativeUntil = now + 1200;
