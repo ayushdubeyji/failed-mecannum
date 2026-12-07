@@ -539,8 +539,8 @@ static void drainPendingPcCommands(unsigned long now) {
           telemetry.r2wdReturnHome = false;
           telemetry.r2wdMode = cmd.mode;
           r2wdLocalInputAt = 0;
-          r2wdExplicitModeUntil = 0;
-          r2wdModeAuthoritativeUntil = now + 900UL;
+          r2wdExplicitModeUntil = now + 550UL;
+          r2wdModeAuthoritativeUntil = now + 1200UL;
         }
         if (cmd.cmd_flags & R2WD_PC_CMD_360_SCAN) {
           r2wdScan360Until = now + 900UL;
