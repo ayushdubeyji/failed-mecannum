@@ -641,11 +641,13 @@ void uartThreadFunc() {
     std::cerr << "[UART] Warning: Unable to open /dev/rover_rp2040 or /dev/serial0. Retrying in loop...\n";
   }
 
+  const char* envHostIp = getenv("ROVER_HOST_IP");
+  const char* hostIp = (envHostIp && envHostIp[0]) ? envHostIp : "192.168.0.105";
   int udpSock = socket(AF_INET, SOCK_DGRAM, 0);
   struct sockaddr_in hostAddr{}, roverAddr{};
   hostAddr.sin_family = AF_INET;
   hostAddr.sin_port = htons(8888);
-  inet_pton(AF_INET, "192.168.0.111", &hostAddr.sin_addr);
+  inet_pton(AF_INET, hostIp, &hostAddr.sin_addr);
 
   roverAddr.sin_family = AF_INET;
   roverAddr.sin_port = htons(8888);
@@ -953,8 +955,10 @@ void generateHudFrame(std::vector<uint8_t>& rgbOut, int w, int h, uint64_t frame
   drawString(fb, w, h, 330, 280, "MOUNT: FRONT", 0x10b981, 1);
 
   // Bottom Status Line
+  const char* envHostHud = getenv("ROVER_HOST_IP");
+  const char* hostHud = (envHostHud && envHostHud[0]) ? envHostHud : "192.168.0.105";
   fillRect(fb, w, h, 0, 304, w, 16, 0x0c1424);
-  snprintf(buf, sizeof(buf), "#%llu | PORT 8081 | ROS2 UDP: 192.168.0.111:8888", (unsigned long long)frameNum);
+  snprintf(buf, sizeof(buf), "#%llu | PORT 8081 | ROS2 UDP: %s:8888", (unsigned long long)frameNum, hostHud);
   drawString(fb, w, h, 10, 308, buf, 0x64748b, 1);
 }
 

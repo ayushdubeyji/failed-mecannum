@@ -1,18 +1,18 @@
         // WebSocket Connection
         let ws = null;
-        let activeMode = 1;
+        let activeMode = 0;
         let vx = 0, vy = 0, vz = 0;
         let pan = 1500, tilt = 1500;
+        let lastSentZeroCtrl = true;
 
         let crashProtOn = true;
         const modeNames = {
-            1: "Holonomic", 2: "Pure Strafe", 3: "Pivot (Tank)",
-            4: "Diagonal", 5: "Heading-Lock", 6: "Orbit", 7: "Semi-Auto (Tank)",
-            9: "Full Auto (ROS2 VFH+)"
+            0: "Normal (Holo)", 1: "Crawl", 2: "Cruise", 3: "Sport",
+            4: "Field-Oriented", 5: "Heading-Lock", 6: "Drift", 7: "Orbit",
+            8: "Tank", 9: "Auto (Hybrid)"
         };
 
-        function toggleCrashProt() {
-            crashProtOn = !crashProtOn;
+        function syncCrashProtBtn() {
             const btn = document.getElementById('btn-crash-prot');
             if (btn) {
                 btn.innerText = crashProtOn ? "ON (ALL MODES)" : "OFF";
@@ -20,8 +20,18 @@
                 btn.style.borderColor = crashProtOn ? "#10b981" : "#ef4444";
                 btn.style.background = crashProtOn ? "rgba(16, 185, 129, 0.2)" : "rgba(239, 68, 68, 0.15)";
             }
+        }
+
+        function toggleCrashProt() {
+            crashProtOn = !crashProtOn;
+            syncCrashProtBtn();
             if (ws && ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({ type: "set_mode", mode: activeMode, crash_prot: crashProtOn }));
+                ws.send(JSON.stringify({
+                    type: "set_mode",
+                    mode: activeMode,
+                    speed: Math.round(speedCeiling * 100),
+                    crash_prot: crashProtOn
+                }));
             }
         }
 
@@ -58,111 +68,38 @@
             });
             document.getElementById('active-mode-label').innerText = modeNames[modeId] || ("Mode " + modeId);
             if (ws && ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({ type: "set_mode", mode: modeId }));
+                ws.send(JSON.stringify({
+                    type: "set_mode",
+                    mode: modeId,
+                    speed: Math.round(speedCeiling * 100),
+                    crash_prot: crashProtOn
+                }));
             }
         }
 
-        function updateGimbal() {
-            pan = parseFloat(document.getElementById('pan-slider').value);
-            tilt = parseFloat(document.getElementById('tilt-slider').value);
-            document.getElementById('pan-val').innerText = pan + " us";
-            document.getElementById('tilt-val').innerText = tilt + " us";
-            renderGimbal2DCanvas();
-            if (ws && ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({ type: "pan_tilt", pan: pan, tilt: tilt }));
-            }
-        }
+        function updateGimbal() { /* Servos removed */ }
+        function renderGimbal2DCanvas() {}
+        function setGimbalPreset() {}
+        function setupGimbal2DCanvas() {}
 
-        function renderGimbal2DCanvas() {
-            const canvas = document.getElementById('gimbal-2d-canvas');
-            if (!canvas) return;
-            const ctx = canvas.getContext('2d');
-            const w = canvas.width;
-            const h = canvas.height;
-            ctx.clearRect(0, 0, w, h);
-
-            // Crosshair lines
-            ctx.strokeStyle = 'rgba(56, 189, 248, 0.2)';
-            ctx.lineWidth = 1;
-            ctx.beginPath();
-            ctx.moveTo(w / 2, 0); ctx.lineTo(w / 2, h);
-            ctx.moveTo(0, h / 2); ctx.lineTo(w, h / 2);
-            ctx.arc(w / 2, h / 2, 25, 0, Math.PI * 2);
-            ctx.stroke();
-
-            // Pan 1000..2000 -> 0..w, Tilt 1000..2000 -> 0..h
-            const nx = Math.max(0, Math.min(1, (pan - 1000) / 1000.0));
-            const ny = Math.max(0, Math.min(1, (tilt - 1000) / 1000.0));
-            const cx = Math.max(6, Math.min(w - 6, nx * w));
-            const cy = Math.max(6, Math.min(h - 6, ny * h));
-
-            ctx.strokeStyle = '#00e5ff';
-            ctx.lineWidth = 1.5;
-            ctx.beginPath();
-            ctx.arc(cx, cy, 7, 0, Math.PI * 2);
-            ctx.stroke();
-            ctx.fillStyle = '#00e5ff';
-            ctx.beginPath();
-            ctx.arc(cx, cy, 2.5, 0, Math.PI * 2);
-            ctx.fill();
-
-            const ro = document.getElementById('gimbal-pos-readout');
-            if (ro) ro.innerText = `${Math.round(pan)} us / ${Math.round(tilt)} us`;
-        }
-
-        function setGimbalPreset(p, t) {
-            pan = p;
-            tilt = t;
-            const pSlider = document.getElementById('pan-slider');
-            const tSlider = document.getElementById('tilt-slider');
-            if (pSlider) pSlider.value = pan;
-            if (tSlider) tSlider.value = tilt;
-            const pVal = document.getElementById('pan-val');
-            const tVal = document.getElementById('tilt-val');
-            if (pVal) pVal.innerText = pan + " us";
-            if (tVal) tVal.innerText = tilt + " us";
-            renderGimbal2DCanvas();
-            if (ws && ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({ type: "pan_tilt", pan: pan, tilt: tilt }));
-            }
-        }
-
-        function setupGimbal2DCanvas() {
-            const canvas = document.getElementById('gimbal-2d-canvas');
-            if (!canvas) return;
-            let isDragging = false;
-            const handlePtr = (clientX, clientY) => {
-                const rect = canvas.getBoundingClientRect();
-                const rx = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-                const ry = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
-                setGimbalPreset(Math.round(1000 + rx * 1000), Math.round(1000 + ry * 1000));
-            };
-            canvas.addEventListener('mousedown', (e) => { isDragging = true; handlePtr(e.clientX, e.clientY); });
-            window.addEventListener('mousemove', (e) => { if (isDragging) handlePtr(e.clientX, e.clientY); });
-            window.addEventListener('mouseup', () => { isDragging = false; });
-            canvas.addEventListener('touchstart', (e) => {
-                e.preventDefault();
-                if (e.touches.length > 0) { isDragging = true; handlePtr(e.touches[0].clientX, e.touches[0].clientY); }
-            }, { passive: false });
-            canvas.addEventListener('touchmove', (e) => {
-                e.preventDefault();
-                if (isDragging && e.touches.length > 0) { handlePtr(e.touches[0].clientX, e.touches[0].clientY); }
-            }, { passive: false });
-            window.addEventListener('touchend', () => { isDragging = false; });
-            renderGimbal2DCanvas();
-        }
-
-        function sendControl() {
+        function sendControl(forceSend = false) {
+            const isMoving = (Math.abs(vx) > 0.001 || Math.abs(vy) > 0.001 || Math.abs(vz) > 0.001);
+            if (!forceSend && !isMoving && lastSentZeroCtrl) return;
+            const txVx = isMoving ? Math.max(-1, Math.min(1, vx + trimVx)) : 0;
+            const txVy = isMoving ? Math.max(-1, Math.min(1, vy + trimVy)) : 0;
+            const txVz = isMoving ? Math.max(-2, Math.min(2, vz + trimVz)) : 0;
+            lastSentZeroCtrl = !isMoving;
             if (ws && ws.readyState === WebSocket.OPEN) {
                 ws.send(JSON.stringify({
                     type: "control",
-                    vx: vx,
-                    vy: vy,
-                    vz: vz,
+                    vx: txVx,
+                    vy: txVy,
+                    vz: txVz,
                     speed: Math.round(speedCeiling * 100),
                     pan: pan,
                     tilt: tilt,
-                    mode: activeMode
+                    mode: activeMode,
+                    crash_prot: crashProtOn
                 }));
             }
         }
@@ -233,8 +170,8 @@
 
         if (document.getElementById('joy-rot')) {
             setupJoystick('joy-rot', 'knob-rot', (normX, normY) => {
-                vz = -normX * 2.0; // rotation yaw rad/s
-                sendControl();
+                vz = normX * 2.0; // CW positive matching RoverPkt.z
+                sendControl(true);
             });
         }
 
@@ -251,16 +188,16 @@
         const histTickRate = [];
 
         const compassCanvas = document.getElementById('compass-canvas');
-        const compassCtx = compassCanvas.getContext('2d');
+        const compassCtx = compassCanvas ? compassCanvas.getContext('2d') : null;
 
         const chartHeadingCanvas = document.getElementById('chart-heading');
-        const chartHeadingCtx = chartHeadingCanvas.getContext('2d');
+        const chartHeadingCtx = chartHeadingCanvas ? chartHeadingCanvas.getContext('2d') : null;
 
         const chartPwmCanvas = document.getElementById('chart-pwm');
-        const chartPwmCtx = chartPwmCanvas.getContext('2d');
+        const chartPwmCtx = chartPwmCanvas ? chartPwmCanvas.getContext('2d') : null;
 
         const chartTickRateCanvas = document.getElementById('chart-tickrate');
-        const chartTickRateCtx = chartTickRateCanvas.getContext('2d');
+        const chartTickRateCtx = chartTickRateCanvas ? chartTickRateCanvas.getContext('2d') : null;
 
         function updateTelemetryUI(t) {
             if (t.remote_mode !== undefined) {
@@ -332,11 +269,16 @@
             drawTickRateChart();
         }
 
-        let currentDoaDeg = 0.0, currentDoaConf = 0.0, currentRadarPres = false, currentRadarMm = 0, currentVoiceState = "IDLE_LISTEN";
+        let currentDoaDeg = 0.0, currentDoaConf = 0.0, currentVoiceState = "IDLE_LISTEN";
+        let currentTof8Cols = [4000, 4000, 4000, 4000, 4000, 4000, 4000, 4000];
+        let currentTof8MinMm = 4000;
+        let lastMagRad = 0.0;
 
         function drawCompass(yawRad, magRad) {
+            if (!compassCanvas || !compassCtx) return;
             const w = compassCanvas.width = compassCanvas.offsetWidth;
             const h = compassCanvas.height = compassCanvas.offsetHeight;
+            if (w <= 0 || h <= 0) return;
             compassCtx.clearRect(0, 0, w, h);
 
             const cx = w / 2;
@@ -360,30 +302,28 @@
             compassCtx.fillText('E', cx + r - 8, cy);
             compassCtx.fillText('W', cx - r + 8, cy);
 
-            // 1. Draw Radar ±60° Forward Field of View Cone on Compass
+            // 1. Draw VL53L5CX 8x8 Matrix (±22.5° Forward) 8-Column Sector Fan on Compass
             compassCtx.save();
             compassCtx.translate(cx, cy);
             compassCtx.rotate(yawRad);
-            compassCtx.beginPath();
-            compassCtx.moveTo(0, 0);
-            compassCtx.arc(0, 0, r * 0.82, -Math.PI / 2 - Math.PI / 3, -Math.PI / 2 + Math.PI / 3);
-            compassCtx.closePath();
-            compassCtx.fillStyle = currentRadarPres ? 'rgba(239, 68, 68, 0.25)' : 'rgba(245, 158, 11, 0.12)';
-            compassCtx.fill();
-            compassCtx.strokeStyle = currentRadarPres ? 'rgba(239, 68, 68, 0.7)' : 'rgba(245, 158, 11, 0.4)';
-            compassCtx.lineWidth = 1;
-            compassCtx.stroke();
-
-            // Radar detected target marker
-            if (currentRadarPres) {
-                const targetDistRatio = Math.min(1.0, Math.max(0.15, (currentRadarMm || 1000) / 4000.0));
-                const pipY = -r * 0.82 * targetDistRatio;
+            const fovRad = 45.0 * Math.PI / 180.0;
+            const sectorStep = fovRad / 8.0;
+            for (let c = 0; c < 8; c++) {
+                const dMm = currentTof8Cols[c] || 4000;
+                const clampedMm = Math.min(2500, Math.max(100, dMm >= 3900 ? 2500 : dMm));
+                const reach = r * 0.85 * (clampedMm / 2500.0);
+                const a0 = -Math.PI / 2 - fovRad * 0.5 + c * sectorStep;
+                const a1 = a0 + sectorStep;
                 compassCtx.beginPath();
-                compassCtx.arc(0, pipY, 4.5, 0, Math.PI * 2);
-                compassCtx.fillStyle = '#ef4444';
+                compassCtx.moveTo(0, 0);
+                compassCtx.arc(0, 0, reach, a0, a1);
+                compassCtx.closePath();
+                const isCrit = (dMm >= 15 && dMm < 250);
+                const isWarn = (dMm >= 250 && dMm < 550);
+                compassCtx.fillStyle = isCrit ? 'rgba(239, 68, 68, 0.35)' : (isWarn ? 'rgba(245, 158, 11, 0.28)' : 'rgba(16, 185, 129, 0.18)');
                 compassCtx.fill();
-                compassCtx.strokeStyle = '#ffffff';
-                compassCtx.lineWidth = 1.5;
+                compassCtx.strokeStyle = isCrit ? 'rgba(239, 68, 68, 0.7)' : (isWarn ? 'rgba(245, 158, 11, 0.6)' : 'rgba(16, 185, 129, 0.45)');
+                compassCtx.lineWidth = 0.8;
                 compassCtx.stroke();
             }
 
@@ -443,8 +383,10 @@
         }
 
         function drawHeadingChart() {
+            if (!chartHeadingCanvas || !chartHeadingCtx) return;
             const w = chartHeadingCanvas.width = chartHeadingCanvas.offsetWidth;
             const h = chartHeadingCanvas.height = chartHeadingCanvas.offsetHeight;
+            if (w <= 0 || h <= 0) return;
             chartHeadingCtx.clearRect(0, 0, w, h);
 
             // Zero line
@@ -482,8 +424,10 @@
         }
 
         function drawPwmChart() {
+            if (!chartPwmCanvas || !chartPwmCtx) return;
             const w = chartPwmCanvas.width = chartPwmCanvas.offsetWidth;
             const h = chartPwmCanvas.height = chartPwmCanvas.offsetHeight;
+            if (w <= 0 || h <= 0) return;
             chartPwmCtx.clearRect(0, 0, w, h);
 
             // Midline (0 PWM)
@@ -516,8 +460,10 @@
         }
 
         function drawTickRateChart() {
+            if (!chartTickRateCanvas || !chartTickRateCtx) return;
             const w = chartTickRateCanvas.width = chartTickRateCanvas.offsetWidth;
             const h = chartTickRateCanvas.height = chartTickRateCanvas.offsetHeight;
+            if (w <= 0 || h <= 0) return;
             chartTickRateCtx.clearRect(0, 0, w, h);
 
             if (histTickRate.length < 2) return;
@@ -543,8 +489,12 @@
             chartTickRateCtx.stroke();
         }
 
-        // Heartbeat send interval
-        setInterval(sendControl, 50);
+        // Active motion heartbeat (stops spamming idle zero packets so S3/Autonav aren't interrupted)
+        setInterval(() => {
+            if (Math.abs(vx) > 0.001 || Math.abs(vy) > 0.001 || Math.abs(vz) > 0.001) {
+                sendControl(true);
+            }
+        }, 50);
 
         
         // --- Precision & Finer Controls State ---
@@ -554,7 +504,14 @@
         function updateSpeedLimit(val) {
             speedCeiling = parseInt(val) / 100.0;
             document.getElementById('speed-limit-val').innerText = val + '%';
-            sendControl();
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({
+                    type: "set_mode",
+                    mode: activeMode,
+                    speed: Math.round(speedCeiling * 100),
+                    crash_prot: crashProtOn
+                }));
+            }
         }
 
         function updateTrim(axis, val) {
@@ -592,31 +549,47 @@
                 vx: dx * speedCeiling,
                 vy: dy * speedCeiling,
                 vz: dz * speedCeiling,
+                speed: Math.round(speedCeiling * 100),
+                mode: activeMode,
+                crash_prot: crashProtOn,
                 pan: pan,
                 tilt: tilt
             };
             ws.send(JSON.stringify(payload));
             setTimeout(() => {
                 if (vx === 0 && vy === 0 && vz === 0) {
-                    ws.send(JSON.stringify({ type: "control", vx: 0, vy: 0, vz: 0, pan: pan, tilt: tilt }));
+                    ws.send(JSON.stringify({
+                        type: "control",
+                        vx: 0,
+                        vy: 0,
+                        vz: 0,
+                        speed: Math.round(speedCeiling * 100),
+                        mode: activeMode,
+                        crash_prot: crashProtOn,
+                        pan: pan,
+                        tilt: tilt
+                    }));
                 }
-            }, 60);
+            }, 90);
         }
 
         function triggerEStop() {
             vx = 0; vy = 0; vz = 0;
             if (ws && ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({ type: "control", vx: 0, vy: 0, vz: 0, pan: pan, tilt: tilt }));
+                ws.send(JSON.stringify({ type: "estop" }));
             }
+            activeMode = 0;
+            document.querySelectorAll('.btn-mode').forEach((btn) => {
+                const m = parseInt(btn.getAttribute('data-mode') || btn.getAttribute('onclick')?.match(/\d+/)?.[0]);
+                btn.classList.toggle('active', m === 0);
+            });
+            const lbl = document.getElementById('active-mode-label');
+            if (lbl) lbl.innerText = modeNames[0] || "Normal";
             if (typeof resetKnobs === 'function') resetKnobs();
             const badge = document.getElementById('status-badge');
             if (badge) {
                 badge.innerText = "E-STOP ENGAGED";
                 badge.className = "badge offline";
-                setTimeout(() => {
-                    badge.innerText = "ONLINE (20Hz)";
-                    badge.className = "badge online";
-                }, 1000);
             }
         }
 
@@ -636,13 +609,12 @@
             let updated = false;
             if (e.code === 'KeyW' || e.code === 'ArrowUp') { vx = speedCeiling; updated = true; }
             else if (e.code === 'KeyS' || e.code === 'ArrowDown') { vx = -speedCeiling; updated = true; }
-            if (e.code === 'KeyA' || e.code === 'ArrowLeft') { vy = speedCeiling; updated = true; }
-            else if (e.code === 'KeyD' || e.code === 'ArrowRight') { vy = -speedCeiling; updated = true; }
-            if (e.code === 'KeyQ') { vz = speedCeiling; updated = true; }
-            else if (e.code === 'KeyE') { vz = -speedCeiling; updated = true; }
-            if (e.code === 'Space') { triggerEStop(); e.preventDefault(); return; }
+            if (e.code === 'KeyA' || e.code === 'ArrowLeft') { vy = -speedCeiling; updated = true; }
+            else if (e.code === 'KeyD' || e.code === 'ArrowRight') { vy = speedCeiling; updated = true; }
+            if (e.code === 'KeyQ') { vz = -speedCeiling; updated = true; }
+            else if (e.code === 'KeyE') { vz = speedCeiling; updated = true; }
             if (updated) {
-                sendControl();
+                sendControl(true);
                 e.preventDefault();
             }
         });
@@ -696,15 +668,10 @@
         let trailLine = null;
         let lastTrailX = 9999, lastTrailZ = 9999;
 
-        // Obstacle visualization meshes (5x ToF + 2x Ultrasonic)
-        let usLeftCone = null, usLeftDisc = null;
-        let usRightCone = null, usRightDisc = null;
-        let tofFLRay = null, tofFRRay = null;
-        let tofRLRay = null, tofRRRay = null;
-        let tofPTRay = null;
-        let usCone = null, usDisc = null;
+        // Obstacle visualization meshes (4x VL53L0X + 1x VL53L5CX 8x8 Mast ToF)
         let tofLRay = null, tofRRay = null;
-        let radarConeMesh = null, radarTargetMesh = null;
+        let tofRLRay = null, tofRRRay = null;
+        let tof8Rays = [];
         let doaArrow = null;
 
         if (container3D && typeof THREE !== 'undefined') {
@@ -712,11 +679,13 @@
             scene.background = new THREE.Color(0x060913);
             scene.fog = new THREE.FogExp2(0x060913, 0.045);
 
-            const camera = new THREE.PerspectiveCamera(42, container3D.clientWidth / container3D.clientHeight, 0.08, 120);
+            const initW = container3D.clientWidth || 640;
+            const initH = container3D.clientHeight || 480;
+            const camera = new THREE.PerspectiveCamera(42, initW / initH, 0.08, 120);
             camera.position.set(1.15, 0.85, 1.35);
 
             const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: 'high-performance' });
-            renderer.setSize(container3D.clientWidth, container3D.clientHeight);
+            renderer.setSize(initW, initH);
             renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
             renderer.shadowMap.enabled = true;
             renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -904,9 +873,9 @@
             const mapDotCloud = new THREE.Points(mapDotGeo, mapDotMat);
             scene.add(mapDotCloud);
 
-            // Rolling sensor filters for outlier rejection (5x ToF + 2x Ultrasonic)
-            const tofFLHistory = [], tofFRHistory = [], tofRLHistory = [], tofRRHistory = [], tofPTHistory = [];
-            const usLHistory = [], usRHistory = [];
+            // Rolling sensor filters for outlier rejection (4x VL53L0X + VL53L5CX 8x8 Mast)
+            const tofLHistory = [], tofRHistory = [], tofRLHistory = [], tofRRHistory = [];
+            const tof8ColHistories = Array.from({ length: 8 }, () => []);
             const HIST_SIZE = 5;
 
             function filterSensorDist(history, rawDistMm, minMm = 30, maxMm = 1800) {
@@ -925,43 +894,37 @@
             const dummyMatrix = new THREE.Matrix4();
             let confirmedWallCount = 0;
 
-            function update3DMapFromSensors(rPosX, rPosZ, rYaw, rawTofL, rawTofR, rawUltra, extraSensors) {
+            function update3DMapFromSensors(rPosX, rPosZ, rYaw, rawTofL, rawTofR, rawTofRL, rawTofRR, tof8ColsOpt) {
                 const now = performance.now();
                 const fwdX = -Math.sin(rYaw), fwdZ = -Math.cos(rYaw);
                 const rightX = Math.cos(rYaw), rightZ = -Math.sin(rYaw);
 
-                let rawFL = rawTofL, rawFR = rawTofL, rawRL = rawTofR, rawRR = rawTofR, rawPT = 0;
-                let rawUsL = rawUltra, rawUsR = rawUltra;
-                let ptPanRad = 0.0;
+                const dL = filterSensorDist(tofLHistory, rawTofL, 25, 1900);
+                const dR = filterSensorDist(tofRHistory, rawTofR, 25, 1900);
+                const dRL = filterSensorDist(tofRLHistory, rawTofRL, 25, 1900);
+                const dRR = filterSensorDist(tofRRHistory, rawTofRR, 25, 1900);
 
-                if (extraSensors && typeof extraSensors === 'object') {
-                    if (extraSensors.fl !== undefined) rawFL = extraSensors.fl;
-                    if (extraSensors.fr !== undefined) rawFR = extraSensors.fr;
-                    if (extraSensors.rl !== undefined) rawRL = extraSensors.rl;
-                    if (extraSensors.rr !== undefined) rawRR = extraSensors.rr;
-                    if (extraSensors.pt !== undefined) rawPT = extraSensors.pt;
-                    if (extraSensors.usL !== undefined) rawUsL = extraSensors.usL;
-                    if (extraSensors.usR !== undefined) rawUsR = extraSensors.usR;
-                    if (extraSensors.panRad !== undefined) ptPanRad = extraSensors.panRad;
-                }
-
-                const dFL = filterSensorDist(tofFLHistory, rawFL, 30, 1500);
-                const dFR = filterSensorDist(tofFRHistory, rawFR, 30, 1500);
-                const dRL = filterSensorDist(tofRLHistory, rawRL, 30, 1500);
-                const dRR = filterSensorDist(tofRRHistory, rawRR, 30, 1500);
-                const dPT = filterSensorDist(tofPTHistory, rawPT, 30, 1500);
-                const dUsL = filterSensorDist(usLHistory, rawUsL, 40, 2500);
-                const dUsR = filterSensorDist(usRHistory, rawUsR, 40, 2500);
-
+                // ROS 2 REP-103 Physical Sensor Poses:
+                // CH0 Left (0, +51.5mm, +90°), CH1 Right (0, -51.5mm, -90°)
+                // CH2 RL (-80mm, +69.6mm, +135°), CH3 RR (-80mm, -69.6mm, -135°)
                 const sensorConfigs = [
-                    { d: dFL, bx: -0.0696, bz: 0.0800, angRad: 0.0 },              // FL ToF: 0 deg
-                    { d: dFR, bx: +0.0696, bz: 0.0800, angRad: 0.0 },              // FR ToF: 0 deg
-                    { d: dRL, bx: -0.0696, bz: -0.0800, angRad: 3 * Math.PI / 4 }, // RL ToF: +135 deg
-                    { d: dRR, bx: +0.0696, bz: -0.0800, angRad: -3 * Math.PI / 4 },// RR ToF: -135 deg
-                    { d: dPT, bx: 0.0, bz: 0.0800, angRad: ptPanRad },              // PT ToF: 0 + pan
-                    { d: dUsL, bx: -0.0515, bz: 0.0, angRad: Math.PI / 2 },        // US Left: +90 deg
-                    { d: dUsR, bx: +0.0515, bz: 0.0, angRad: -Math.PI / 2 }        // US Right: -90 deg
+                    { d: dL,  bx: -0.0515, bz: 0.0,     angRad: Math.PI / 2 },
+                    { d: dR,  bx: +0.0515, bz: 0.0,     angRad: -Math.PI / 2 },
+                    { d: dRL, bx: -0.0696, bz: -0.0800, angRad: 3 * Math.PI / 4 },
+                    { d: dRR, bx: +0.0696, bz: -0.0800, angRad: -3 * Math.PI / 4 }
                 ];
+
+                // CH4 VL53L5CX 8x8 Mast (0, 0, z=150mm) spanning ±22.5°
+                if (Array.isArray(tof8ColsOpt) && tof8ColsOpt.length >= 8) {
+                    const fov = 45.0 * Math.PI / 180.0;
+                    for (let c = 0; c < 8; c++) {
+                        const dc = filterSensorDist(tof8ColHistories[c], Number(tof8ColsOpt[c] || 4000), 25, 2500);
+                        if (dc !== null) {
+                            const ang = fov * (0.5 - (c + 0.5) / 8.0);
+                            sensorConfigs.push({ d: dc, bx: 0.0, bz: 0.0, angRad: ang });
+                        }
+                    }
+                }
 
                 const hitsToProcess = [];
                 for (const cfg of sensorConfigs) {
@@ -1213,71 +1176,23 @@
                 proceduralRoverGroup.add(wHub);
             });
 
-            // 4. Pan-Tilt Arducam IMX519 Mast
-            const mastGeo = new THREE.CylinderGeometry(0.008, 0.008, 0.045, 12);
+            // 4. VL53L5CX 8x8 ToF Mast (no camera/servos)
+            const mastGeo = new THREE.CylinderGeometry(0.004, 0.005, 0.085, 10);
             const mastMat = new THREE.MeshStandardMaterial({ color: 0x475569, metalness: 0.6, roughness: 0.4 });
             const mastMesh = new THREE.Mesh(mastGeo, mastMat);
-            mastMesh.position.set(0, 0.011 + 0.025 + 0.0225, -0.040);
+            mastMesh.position.set(0, 0.042 + 0.0425, 0.0);
             proceduralRoverGroup.add(mastMesh);
-
-            const camHeadGeo = new THREE.BoxGeometry(0.028, 0.028, 0.022);
-            const camHeadMat = new THREE.MeshStandardMaterial({ color: 0x0284c7, metalness: 0.5, roughness: 0.3 });
-            const camHeadMesh = new THREE.Mesh(camHeadGeo, camHeadMat);
-            camHeadMesh.position.set(0, 0.011 + 0.025 + 0.045 + 0.014, -0.040);
-            
-            const lensGeo = new THREE.CylinderGeometry(0.007, 0.007, 0.010, 16);
-            lensGeo.rotateX(Math.PI / 2);
-            const lensMat = new THREE.MeshStandardMaterial({ color: 0x10b981, roughness: 0.1 });
-            const lensMesh = new THREE.Mesh(lensGeo, lensMat);
-            lensMesh.position.set(0, 0, -0.012);
-            camHeadMesh.add(lensMesh);
-            proceduralRoverGroup.add(camHeadMesh);
 
             roverMesh.add(proceduralRoverGroup);
 
 
-            // --- Obstacle Visualization Sensors (5x ToF + 2x Ultrasonic) ---
-            // 1. Dual Lateral Ultrasonic Sensor Cones (Left +90° & Right -90°, height 94mm)
-            const makeUsConeMesh = (xPos, rotY) => {
-                const group = new THREE.Group();
-                const coneGeo = new THREE.ConeGeometry(0.16, 0.5, 16, 1, true);
-                coneGeo.rotateX(-Math.PI / 2);
-                coneGeo.translate(0, 0, -0.25);
-                const coneMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.22, wireframe: true });
-                const cone = new THREE.Mesh(coneGeo, coneMat);
-
-                const discGeo = new THREE.RingGeometry(0.02, 0.10, 16);
-                const discMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.65, side: THREE.DoubleSide });
-                const disc = new THREE.Mesh(discGeo, discMat);
-                disc.position.z = -0.5;
-
-                group.add(cone);
-                group.add(disc);
-                group.position.set(xPos, 0.094, 0.0);
-                group.rotation.y = rotY;
-                return { group, cone, disc };
-            };
-
-            const usLObj = makeUsConeMesh(-0.0515, Math.PI / 2);  // Left lateral (+90 deg)
-            usLeftCone = usLObj.cone;
-            usLeftDisc = usLObj.disc;
-            roverMesh.add(usLObj.group);
-
-            const usRObj = makeUsConeMesh(+0.0515, -Math.PI / 2); // Right lateral (-90 deg)
-            usRightCone = usRObj.cone;
-            usRightDisc = usRObj.disc;
-            roverMesh.add(usRObj.group);
-
-            usCone = usLeftCone;
-            usDisc = usLeftDisc;
-
-            // 2. 5x VL53L0X ToF Beams (FL, FR, RL, RR, Pan-Tilt)
+            // --- Obstacle Visualization Sensors (4x VL53L0X + 1x VL53L5CX 8x8 Mast) ---
             const tofGeo = new THREE.CylinderGeometry(0.0035, 0.0035, 0.5, 8);
             tofGeo.rotateX(-Math.PI / 2);
             tofGeo.translate(0, 0, -0.25);
 
-            const createTofRay = (x, y, z, rotY) => {
-                const mat = new THREE.MeshBasicMaterial({ color: 0x10b981, transparent: true, opacity: 0.65 });
+            const createTofRay = (x, y, z, rotY, hexCol = 0x10b981) => {
+                const mat = new THREE.MeshBasicMaterial({ color: hexCol, transparent: true, opacity: 0.65 });
                 const mesh = new THREE.Mesh(tofGeo.clone(), mat);
                 mesh.position.set(x, y, z);
                 mesh.rotation.y = rotY;
@@ -1285,32 +1200,20 @@
                 return mesh;
             };
 
-            tofFLRay = createTofRay(-0.0696, 0.094, -0.080, 0.0);                 // FL ToF: 0 deg
-            tofFRRay = createTofRay(+0.0696, 0.094, -0.080, 0.0);                 // FR ToF: 0 deg
-            tofRLRay = createTofRay(-0.0696, 0.094, +0.080, 3 * Math.PI / 4);     // RL ToF: +135 deg
-            tofRRRay = createTofRay(+0.0696, 0.094, +0.080, -3 * Math.PI / 4);    // RR ToF: -135 deg
-            tofPTRay = createTofRay(0.0, 0.125, -0.080, 0.0);                     // Pan-Tilt ToF
-            tofPTRay.rotation.order = 'YXZ';
+            // 4x VL53L0X Perimeter Rays (height 94mm above ground)
+            tofLRay  = createTofRay(-0.0515, 0.094,  0.000,  Math.PI / 2,     0x38bdf8); // CH0 Left (+90°)
+            tofRRay  = createTofRay(+0.0515, 0.094,  0.000, -Math.PI / 2,     0x38bdf8); // CH1 Right (-90°)
+            tofRLRay = createTofRay(-0.0696, 0.094, +0.080,  3 * Math.PI / 4, 0x10b981); // CH2 RL (+135°)
+            tofRRRay = createTofRay(+0.0696, 0.094, +0.080, -3 * Math.PI / 4, 0x10b981); // CH3 RR (-135°)
 
-            tofLRay = tofFLRay;
-            tofRRay = tofRLRay;
+            // 8x Column Rays from CH4 VL53L5CX 8x8 Mast (x=0, y=0.150m, z=0, ±22.5°)
+            const fov8 = 45.0 * Math.PI / 180.0;
+            for (let c = 0; c < 8; c++) {
+                const ang = fov8 * (0.5 - (c + 0.5) / 8.0);
+                tof8Rays.push(createTofRay(0.0, 0.150, 0.0, ang, 0x10b981));
+            }
 
-            // 3. HLK-LD2402 24GHz Radar ±60° Field of View Cone & Target Indicator
-            const radarConeGeo = new THREE.RingGeometry(0.08, 2.0, 32, 1, Math.PI / 2 - Math.PI / 3, 2 * Math.PI / 3);
-            radarConeGeo.rotateX(-Math.PI / 2);
-            const radarConeMat = new THREE.MeshBasicMaterial({ color: 0xf59e0b, transparent: true, opacity: 0.14, side: THREE.DoubleSide });
-            radarConeMesh = new THREE.Mesh(radarConeGeo, radarConeMat);
-            radarConeMesh.position.set(0, 0.06, -0.11);
-            roverMesh.add(radarConeMesh);
-
-            const radarTargetGeo = new THREE.SphereGeometry(0.045, 16, 16);
-            const radarTargetMat = new THREE.MeshBasicMaterial({ color: 0xef4444 });
-            radarTargetMesh = new THREE.Mesh(radarTargetGeo, radarTargetMat);
-            radarTargetMesh.position.set(0, 0.06, -0.6);
-            radarTargetMesh.visible = false;
-            roverMesh.add(radarTargetMesh);
-
-            // 4. 3D Acoustic Bearing Indicator (Voice DOA Arrow at mast height z=0.16m)
+            // 3D Acoustic Bearing Indicator (Voice DOA Arrow at mast height z=0.17m)
             doaArrow = new THREE.ArrowHelper(
                 new THREE.Vector3(0, 0, -1),
                 new THREE.Vector3(0, 0.16, 0),
@@ -1354,111 +1257,49 @@
                 return modGroup;
             };
 
-            // 1. Mount 4x VL53L0X ToF Modules at corners
-            const tofFLMesh = createTofModuleMesh();
-            tofFLMesh.position.set(-0.0696, 0.045, -0.080);
-            tofFLMesh.rotation.y = 0.0;
-            physicalSensorsGroup.add(tofFLMesh);
+            // 1. Mount 4x VL53L0X Perimeter ToF Modules (Left +90°, Right -90°, RL +135°, RR -135°)
+            const tofLMesh = createTofModuleMesh();
+            tofLMesh.position.set(-0.0515, 0.052, 0.0);
+            tofLMesh.rotation.y = Math.PI / 2;
+            physicalSensorsGroup.add(tofLMesh);
 
-            const tofFRMesh = createTofModuleMesh();
-            tofFRMesh.position.set(+0.0696, 0.045, -0.080);
-            tofFRMesh.rotation.y = 0.0;
-            physicalSensorsGroup.add(tofFRMesh);
+            const tofRMesh = createTofModuleMesh();
+            tofRMesh.position.set(+0.0515, 0.052, 0.0);
+            tofRMesh.rotation.y = -Math.PI / 2;
+            physicalSensorsGroup.add(tofRMesh);
 
             const tofRLMesh = createTofModuleMesh();
-            tofRLMesh.position.set(-0.0696, 0.045, +0.080);
+            tofRLMesh.position.set(-0.0696, 0.052, +0.080);
             tofRLMesh.rotation.y = 3 * Math.PI / 4;
             physicalSensorsGroup.add(tofRLMesh);
 
             const tofRRMesh = createTofModuleMesh();
-            tofRRMesh.position.set(+0.0696, 0.045, +0.080);
+            tofRRMesh.position.set(+0.0696, 0.052, +0.080);
             tofRRMesh.rotation.y = -3 * Math.PI / 4;
             physicalSensorsGroup.add(tofRRMesh);
 
-            // Helper: Create an HC-SR04 Ultrasonic Sonar Module (Blue PCB + dual silver eye transducers)
-            const createUltrasonicModuleMesh = () => {
-                const usGroup = new THREE.Group();
-                const pcbGeo = new THREE.BoxGeometry(0.045, 0.020, 0.002);
-                const pcbMat = new THREE.MeshStandardMaterial({ color: 0x1d4ed8, roughness: 0.4, metalness: 0.1 });
-                const pcb = new THREE.Mesh(pcbGeo, pcbMat);
-                usGroup.add(pcb);
+            // 2. Mount VL53L5CX 8x8 Matrix ToF on Center Mast (x=0, z=0, z_gnd=150mm)
+            const mastGroup = new THREE.Group();
+            const poleGeo = new THREE.CylinderGeometry(0.004, 0.005, 0.110, 12);
+            const poleMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, metalness: 0.6, roughness: 0.4 });
+            const pole = new THREE.Mesh(poleGeo, poleMat);
+            pole.position.set(0.0, 0.095, 0.0);
+            mastGroup.add(pole);
 
-                const transGeo = new THREE.CylinderGeometry(0.0075, 0.0075, 0.012, 16);
-                transGeo.rotateX(Math.PI / 2);
-                const transMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, metalness: 0.85, roughness: 0.25 });
+            const l5PcbGeo = new THREE.BoxGeometry(0.024, 0.022, 0.003);
+            const l5PcbMat = new THREE.MeshStandardMaterial({ color: 0x0f766e, roughness: 0.3, metalness: 0.25 });
+            const l5Pcb = new THREE.Mesh(l5PcbGeo, l5PcbMat);
+            l5Pcb.position.set(0.0, 0.150, 0.0);
+            mastGroup.add(l5Pcb);
 
-                const grillGeo = new THREE.CircleGeometry(0.0062, 16);
-                const grillMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.8 });
+            const l5WinGeo = new THREE.BoxGeometry(0.008, 0.006, 0.002);
+            const l5WinMat = new THREE.MeshStandardMaterial({ color: 0x10b981, emissive: 0x10b981, emissiveIntensity: 0.9 });
+            const l5Win = new THREE.Mesh(l5WinGeo, l5WinMat);
+            l5Win.position.set(0.0, 0.150, -0.002);
+            mastGroup.add(l5Win);
+            physicalSensorsGroup.add(mastGroup);
 
-                const trans1 = new THREE.Mesh(transGeo, transMat);
-                trans1.position.set(-0.013, 0.0, 0.006);
-                const grill1 = new THREE.Mesh(grillGeo, grillMat);
-                grill1.position.set(-0.013, 0.0, 0.0121);
-                usGroup.add(trans1);
-                usGroup.add(grill1);
-
-                const trans2 = new THREE.Mesh(transGeo, transMat);
-                trans2.position.set(0.013, 0.0, 0.006);
-                const grill2 = new THREE.Mesh(grillGeo, grillMat);
-                grill2.position.set(0.013, 0.0, 0.0121);
-                usGroup.add(trans2);
-                usGroup.add(grill2);
-
-                const oscGeo = new THREE.BoxGeometry(0.008, 0.003, 0.003);
-                const oscMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, metalness: 0.9, roughness: 0.1 });
-                const osc = new THREE.Mesh(oscGeo, oscMat);
-                osc.position.set(0.0, 0.0, 0.0025);
-                usGroup.add(osc);
-                return usGroup;
-            };
-
-            // 2. Mount 2x HC-SR04 Ultrasonic Sonars on Left and Right flanks
-            const usLeftMesh = createUltrasonicModuleMesh();
-            usLeftMesh.position.set(-0.078, 0.050, 0.0);
-            usLeftMesh.rotation.y = -Math.PI / 2;
-            physicalSensorsGroup.add(usLeftMesh);
-
-            const usRightMesh = createUltrasonicModuleMesh();
-            usRightMesh.position.set(+0.078, 0.050, 0.0);
-            usRightMesh.rotation.y = Math.PI / 2;
-            physicalSensorsGroup.add(usRightMesh);
-
-            // 3. Pan-Tilt Gimbal Turret (Front Center Deck)
-            const gimbalGroup = new THREE.Group();
-            gimbalGroup.position.set(0.0, 0.042, -0.065);
-
-            const servoGeo = new THREE.BoxGeometry(0.023, 0.012, 0.022);
-            const servoMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.5, metalness: 0.5 });
-            const panServo = new THREE.Mesh(servoGeo, servoMat);
-            panServo.position.y = 0.006;
-            gimbalGroup.add(panServo);
-
-            const hornGeo = new THREE.CylinderGeometry(0.004, 0.004, 0.004, 12);
-            const hornMat = new THREE.MeshStandardMaterial({ color: 0xd97706, metalness: 0.9, roughness: 0.2 });
-            const horn = new THREE.Mesh(hornGeo, hornMat);
-            horn.position.y = 0.014;
-            gimbalGroup.add(horn);
-
-            const uFrameGeo = new THREE.BoxGeometry(0.026, 0.024, 0.004);
-            const uFrameMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.4 });
-            const uFrame = new THREE.Mesh(uFrameGeo, uFrameMat);
-            uFrame.position.set(0, 0.026, 0);
-            gimbalGroup.add(uFrame);
-
-            const headGeo = new THREE.BoxGeometry(0.025, 0.022, 0.020);
-            const headMat = new THREE.MeshStandardMaterial({ color: 0x0284c7, roughness: 0.3, metalness: 0.4 });
-            const head = new THREE.Mesh(headGeo, headMat);
-            head.position.set(0, 0.038, -0.002);
-
-            const camLensGeo = new THREE.CylinderGeometry(0.006, 0.007, 0.008, 16);
-            camLensGeo.rotateX(Math.PI / 2);
-            const camLensMat = new THREE.MeshStandardMaterial({ color: 0x10b981, roughness: 0.1, metalness: 0.3 });
-            const camLens = new THREE.Mesh(camLensGeo, camLensMat);
-            camLens.position.set(0, 0, -0.011);
-            head.add(camLens);
-            gimbalGroup.add(head);
-
-            physicalSensorsGroup.add(gimbalGroup);
+            // 3. Servo Gimbal Removed (Clean Deck)
 
             // 4. Onboard Electronics Stack (7SEMI Mux, MPU6050, RP2040, C3, XL4015)
             const muxPcbGeo = new THREE.BoxGeometry(0.032, 0.002, 0.018);
@@ -1679,31 +1520,23 @@
                 // Real-Time Simulator Kinematics Engine
                 const timeSinceTelem = now - lastTelemTime;
                 if (simMode && timeSinceTelem > 1200) {
-                    // Calculate simulated obstacle proximity for 5x ToF + 2x Ultrasonic sensors
-                    let simTofFL = 2.0, simTofFR = 2.0, simTofRL = 2.0, simTofRR = 2.0, simTofPT = 2.0;
-                    let simUsL = 2.5, simUsR = 2.5;
+                    // Calculate simulated obstacle proximity for 1x 8x8 Mast ToF + 4x VL53L0X ToFs
+                    const simTof8Cols = [2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000];
+                    let simTofFwd = 2.0, simTofRL = 2.0, simTofRR = 2.0;
+                    let simTofL = 2.0, simTofR = 2.0;
 
                     if (typeof arenaObstacles !== 'undefined') {
                         const frontX = -Math.sin(simYaw), frontZ = -Math.cos(simYaw);
                         const rightX = Math.cos(simYaw), rightZ = -Math.sin(simYaw);
-                        const rearX = Math.sin(simYaw), rearZ = Math.cos(simYaw);
 
-                        // Ray directions in arena world frame
-                        const dirFL = { x: frontX, z: frontZ };
-                        const dirFR = { x: frontX, z: frontZ };
-                        const dirPT = { x: frontX, z: frontZ };
-                        // RL (+135 deg from fwd)
                         const angRL = simYaw + 3 * Math.PI / 4;
                         const dirRL = { x: -Math.sin(angRL), z: -Math.cos(angRL) };
-                        // RR (-135 deg from fwd)
                         const angRR = simYaw - 3 * Math.PI / 4;
                         const dirRR = { x: -Math.sin(angRR), z: -Math.cos(angRR) };
-                        // Left US (+90 deg)
-                        const dirUsL = { x: -rightX, z: -rightZ };
-                        // Right US (-90 deg)
-                        const dirUsR = { x: rightX, z: rightZ };
+                        const dirL = { x: -rightX, z: -rightZ };
+                        const dirR = { x: rightX, z: rightZ };
 
-                        const checkRay = (origBx, origBz, dir, maxDist, threshold = 0.85) => {
+                        const checkRay = (origBx, origBz, dir, maxDist, threshold = 0.88) => {
                             let minD = maxDist;
                             const origWorldX = simPosX + origBx * rightX + origBz * frontX;
                             const origWorldZ = simPosZ + origBx * rightZ + origBz * frontZ;
@@ -1719,25 +1552,30 @@
                             return minD;
                         };
 
-                        simTofFL = checkRay(-0.0696, 0.080, dirFL, 2.0, 0.88);
-                        simTofFR = checkRay(+0.0696, 0.080, dirFR, 2.0, 0.88);
-                        simTofPT = checkRay(0.0, 0.080, dirPT, 2.0, 0.88);
-                        simTofRL = checkRay(-0.0696, -0.080, dirRL, 2.0, 0.88);
-                        simTofRR = checkRay(+0.0696, -0.080, dirRR, 2.0, 0.88);
-                        simUsL = checkRay(-0.0515, 0.0, dirUsL, 2.5, 0.78);
-                        simUsR = checkRay(+0.0515, 0.0, dirUsR, 2.5, 0.78);
+                        const fov8 = 45.0 * Math.PI / 180.0;
+                        for (let c = 0; c < 8; c++) {
+                            const angW = simYaw + fov8 * (0.5 - (c + 0.5) / 8.0);
+                            const d = checkRay(0.0, 0.0, { x: -Math.sin(angW), z: -Math.cos(angW) }, 2.2, 0.92);
+                            simTof8Cols[c] = Math.round(d * 1000);
+                            if (d < simTofFwd) simTofFwd = d;
+                        }
+                        simTofL  = checkRay(-0.0515,  0.0,   dirL,  1.9, 0.86);
+                        simTofR  = checkRay(+0.0515,  0.0,   dirR,  1.9, 0.86);
+                        simTofRL = checkRay(-0.0696, -0.080, dirRL, 1.9, 0.86);
+                        simTofRR = checkRay(+0.0696, -0.080, dirRR, 1.9, 0.86);
                     }
+                    currentTof8Cols = simTof8Cols;
+                    currentTof8MinMm = Math.round(simTofFwd * 1000);
 
                     let cmdVx = vx; // forward/back [-1..+1]
                     let cmdVy = vy; // strafe left/right [-1..+1]
                     let cmdVz = vz; // yaw rate [-2..+2]
 
-                    if (activeMode === 7 && Math.abs(vx) < 0.08 && Math.abs(vy) < 0.08 && Math.abs(vz) < 0.08) {
-                        // Idle with zero input must give zero motor output
+                    if (activeMode === 8 && Math.abs(vx) < 0.08 && Math.abs(vy) < 0.08 && Math.abs(vz) < 0.08) {
                         cmdVx = 0.0;
                         cmdVy = 0.0;
                         cmdVz = 0.0;
-                        statusEl.textContent = 'Semi-Auto (Tank): Idle (Zero Motor Output)';
+                        statusEl.textContent = 'Tank Mode: Idle';
                     } else if (isAutoDemo) {
                         autoDemoTime += dt;
                         const phase = autoDemoTime % 16.0;
@@ -1756,38 +1594,35 @@
                         }
                     }
 
-                    // Universal Multi-Sensor Crash Protection across all modes
+                    // Universal Multi-Sensor Crash Protection (8x8 + 4x VL53L0X)
                     if (crashProtOn) {
                         if (cmdVx > 0) {
-                            const minFwd = Math.min(simTofFL, simTofFR, simTofPT);
-                            if (minFwd < 0.18) cmdVx = 0.0;
-                            else if (minFwd < 0.45) cmdVx *= (minFwd - 0.18) / (0.45 - 0.18);
+                            if (simTofFwd < 0.18) cmdVx = 0.0;
+                            else if (simTofFwd < 0.45) cmdVx *= (simTofFwd - 0.18) / (0.45 - 0.18);
                         } else if (cmdVx < 0) {
                             const minRear = Math.min(simTofRL, simTofRR);
                             if (minRear < 0.18) cmdVx = 0.0;
                             else if (minRear < 0.45) cmdVx *= (minRear - 0.18) / (0.45 - 0.18);
                         }
-                        if (cmdVy < 0 && simUsL < 0.35) { // Strafe left
-                            if (simUsL <= 0.14) cmdVy = 0.0;
-                            else cmdVy *= (simUsL - 0.14) / (0.35 - 0.14);
-                        } else if (cmdVy > 0 && simUsR < 0.35) { // Strafe right
-                            if (simUsR <= 0.14) cmdVy = 0.0;
-                            else cmdVy *= (simUsR - 0.14) / (0.35 - 0.14);
+                        if (cmdVy < 0 && simTofL < 0.35) {
+                            if (simTofL <= 0.14) cmdVy = 0.0;
+                            else cmdVy *= (simTofL - 0.14) / (0.35 - 0.14);
+                        } else if (cmdVy > 0 && simTofR < 0.35) {
+                            if (simTofR <= 0.14) cmdVy = 0.0;
+                            else cmdVy *= (simTofR - 0.14) / (0.35 - 0.14);
                         }
                     }
 
-                    const spdScale = (activeMode === 7 ? 0.35 : (speedCeiling || 0.6)) * 1.5;
+                    const spdScale = (activeMode === 1 ? 0.35 : (speedCeiling || 0.6)) * 1.5;
                     const cosY = Math.cos(simYaw);
                     const sinY = Math.sin(simYaw);
                     const fwdMps = cmdVx * spdScale;
-                    const strafeMps = (activeMode === 3 || activeMode === 7 ? 0 : cmdVy) * spdScale;
+                    const strafeMps = (activeMode === 8 ? 0 : cmdVy) * spdScale;
 
-                    // Forward is -Z in arena, Strafe right is +X
                     simPosX += (-fwdMps * sinY + strafeMps * cosY) * dt;
                     simPosZ += (-fwdMps * cosY - strafeMps * sinY) * dt;
-                    simYaw += cmdVz * 1.6 * dt;
+                    simYaw -= cmdVz * 1.6 * dt;
 
-                    // Keep inside arena boundary
                     simPosX = Math.max(-6.5, Math.min(6.5, simPosX));
                     simPosZ = Math.max(-6.5, Math.min(6.5, simPosZ));
 
@@ -1800,37 +1635,37 @@
                         roverMesh.rotation.y = simYaw;
                     }
 
-                    // Update sensor visual cones & beams in Simulator Mode
-                    updateUsCone(usLeftCone, usLeftDisc, simUsL * 1000);
-                    updateUsCone(usRightCone, usRightDisc, simUsR * 1000);
-                    updateTofBeam(tofFLRay, simTofFL * 1000);
-                    updateTofBeam(tofFRRay, simTofFR * 1000);
-                    updateTofBeam(tofRLRay, simTofRL * 1000);
-                    updateTofBeam(tofRRRay, simTofRR * 1000);
-                    updateTofBeam(tofPTRay, simTofPT * 1000);
+                    // Update 4x VL53L0X + 8x8 Mast ToF Beams in Simulator Mode
+                    const updSimBeam = (mesh, distMm, baseHex) => {
+                        if (!mesh) return;
+                        const distM = Math.max(0.05, Math.min(2.0, (distMm > 0 ? distMm : 1800) / 1000.0));
+                        mesh.scale.set(1, 1, distM / 0.5);
+                        mesh.material.color.setHex((distMm > 0 && distMm < 250) ? 0xef4444 : baseHex);
+                    };
+                    updSimBeam(tofLRay, simTofL * 1000, 0x38bdf8);
+                    updSimBeam(tofRRay, simTofR * 1000, 0x38bdf8);
+                    updSimBeam(tofRLRay, simTofRL * 1000, 0x10b981);
+                    updSimBeam(tofRRRay, simTofRR * 1000, 0x10b981);
+                    for (let c = 0; c < tof8Rays.length; c++) {
+                        updSimBeam(tof8Rays[c], simTof8Cols[c], 0x10b981);
+                    }
 
                     // Update HUD indicators
                     const hdDeg = (((-simYaw * 180 / Math.PI) % 360) + 360) % 360;
                     if (valPosEl) valPosEl.innerText = `X:${simPosX.toFixed(2)} Y:${(-simPosZ).toFixed(2)}m`;
                     if (hudPosEl) hudPosEl.innerText = `X: ${simPosX.toFixed(2)}m Y: ${(-simPosZ).toFixed(2)}m`;
                     if (hudYawEl) hudYawEl.textContent = `Y:${hdDeg.toFixed(1)}° P:0.0° R:0.0°`;
-                    if (valRangeEl) valRangeEl.innerText = `FL:${Math.round(simTofFL * 100)} FR:${Math.round(simTofFR * 100)} RL:${Math.round(simTofRL * 100)} RR:${Math.round(simTofRR * 100)} | L:${Math.round(simUsL * 100)} R:${Math.round(simUsR * 100)}cm [SIM]`;
+                    if (valRangeEl) valRangeEl.innerText = `L:${Math.round(simTofL * 100)} R:${Math.round(simTofR * 100)} RL:${Math.round(simTofRL * 100)} RR:${Math.round(simTofRR * 100)}cm [SIM]`;
+                    const valTof8Sim = document.getElementById('val-tof8') || document.getElementById('val-radar');
+                    if (valTof8Sim) valTof8Sim.innerText = `FWD:${Math.round(simTofFwd * 100)}cm [SIM]`;
                     const elYaw = document.getElementById('val-yaw');
                     if (elYaw) elYaw.innerText = hdDeg.toFixed(1) + '°';
 
-                    // Update Compass dial needle
                     if (typeof drawCompass === 'function') {
-                        drawCompass(hdDeg * Math.PI / 180.0, hdDeg * Math.PI / 180.0);
+                        drawCompass(hdDeg * Math.PI / 180.0, lastMagRad);
                     }
 
-                    // Dynamically map walls in simulator mode with all 7 sensors
-                    update3DMapFromSensors(simPosX, simPosZ, simYaw, simTofFL * 1000, simTofRL * 1000, simUsL * 1000, {
-                        fl: simTofFL * 1000, fr: simTofFR * 1000,
-                        rl: simTofRL * 1000, rr: simTofRR * 1000,
-                        pt: simTofPT * 1000,
-                        usL: simUsL * 1000, usR: simUsR * 1000,
-                        panRad: 0.0
-                    });
+                    update3DMapFromSensors(simPosX, simPosZ, simYaw, simTofL * 1000, simTofR * 1000, simTofRL * 1000, simTofRR * 1000, simTof8Cols);
                 } else if (timeSinceTelem <= 1200) {
                     // Live Telemetry Heading Tracking with Smooth Shortest-Angle Interpolation
                     let diff = (targetSimYaw - simYaw) % (Math.PI * 2);
@@ -1855,7 +1690,7 @@
                         hudYawEl.textContent = `Y:${hdDeg.toFixed(1)}° P:${pDeg >= 0 ? '+' : ''}${pDeg.toFixed(1)}° R:${rDeg >= 0 ? '+' : ''}${rDeg.toFixed(1)}°`;
                     }
                     if (typeof drawCompass === 'function') {
-                        drawCompass(hdDeg * Math.PI / 180.0, hdDeg * Math.PI / 180.0);
+                        drawCompass(hdDeg * Math.PI / 180.0, lastMagRad);
                     }
                 }
 
@@ -1905,8 +1740,12 @@
             if (valPosEl) valPosEl.innerText = `X:${posX.toFixed(2)} Y:${posY.toFixed(2)}m`;
             if (hudPosEl) hudPosEl.innerText = `X: ${posX.toFixed(2)}m Y: ${posY.toFixed(2)}m`;
 
-            // Sync Active Mode
-            if (data.mode !== undefined && data.mode !== activeMode) {
+            // Sync Active Mode & Crash Protection
+            if (data.crash_prot !== undefined && Boolean(data.crash_prot) !== crashProtOn) {
+                crashProtOn = Boolean(data.crash_prot);
+                syncCrashProtBtn();
+            }
+            if (data.mode !== undefined && Number(data.mode) !== activeMode) {
                 activeMode = Number(data.mode);
                 document.querySelectorAll('.btn-mode').forEach((btn) => {
                     const m = parseInt(btn.getAttribute('data-mode') || btn.getAttribute('onclick')?.match(/\d+/)?.[0]);
@@ -1916,24 +1755,46 @@
                 if (lbl) lbl.innerText = modeNames[activeMode] || ("Mode " + activeMode);
             }
 
-            // Update online link badge
+            // Update online / C3-only / offline link badge
             if (data.link_type && statusBadgeEl) {
-                statusBadgeEl.className = "badge online";
-                statusBadgeEl.innerText = `ONLINE (${data.link_type})`;
+                if (data.c3_linked && data.rp_alive === false) {
+                    statusBadgeEl.className = "badge warn";
+                    statusBadgeEl.innerText = `C3 ONLY - RP2040 DOWN (${data.link_type})`;
+                } else if (data.link_type === "Initializing..." || data.link_type.startsWith("Offline")) {
+                    statusBadgeEl.className = "badge offline";
+                    statusBadgeEl.innerText = data.link_type === "Initializing..." ? "WAITING FOR LINK" : "OFFLINE (NO LINK)";
+                } else {
+                    statusBadgeEl.className = "badge online";
+                    statusBadgeEl.innerText = `ONLINE (${data.link_type})`;
+                }
             }
 
-            // Update range sensors in header with 5x ToF + 2x Ultrasonic
-            const tofFL = Number(data.tof_fl_mm !== undefined ? data.tof_fl_mm : (data.tof ? data.tof[0] : (data.tof_l_mm || 0)));
-            const tofFR = Number(data.tof_fr_mm !== undefined ? data.tof_fr_mm : (data.tof ? data.tof[1] : (data.tof_l_mm || 0)));
-            const tofRL = Number(data.tof_rl_mm !== undefined ? data.tof_rl_mm : (data.tof ? data.tof[2] : (data.tof_r_mm || 0)));
-            const tofRR = Number(data.tof_rr_mm !== undefined ? data.tof_rr_mm : (data.tof ? data.tof[3] : (data.tof_r_mm || 0)));
+            // Update 4x VL53L0X + 1x VL53L5CX 8x8 Mast ToF readouts (no ultrasonic / no radar)
+            const tof8Ok = (data.tof8_ok !== false);
+            const tofL  = Number(data.us_l_mm !== undefined ? data.us_l_mm : (data.tof ? data.tof[0] : (data.tof_l_mm || 0)));
+            const tofR  = Number(data.us_r_mm !== undefined ? data.us_r_mm : (data.tof ? data.tof[1] : (data.tof_r_mm || 0)));
+            const tofRL = Number(data.tof_rl_mm !== undefined ? data.tof_rl_mm : (data.tof ? data.tof[2] : 0));
+            const tofRR = Number(data.tof_rr_mm !== undefined ? data.tof_rr_mm : (data.tof ? data.tof[3] : 0));
             const tofPT = Number(data.tof_pt_mm !== undefined ? data.tof_pt_mm : (data.tof ? data.tof[4] : 0));
+            const tof8Cols = (tof8Ok && Array.isArray(data.tof8_cols) && data.tof8_cols.length >= 8)
+                ? data.tof8_cols.map(v => Number(v || 4000))
+                : (tof8Ok && tofPT >= 15 && tofPT < 3900
+                    ? [tofPT, tofPT, tofPT, tofPT, tofPT, tofPT, tofPT, tofPT]
+                    : [4000, 4000, 4000, 4000, 4000, 4000, 4000, 4000]);
+            const validCols = tof8Ok ? tof8Cols.filter(v => v >= 15 && v < 3900) : [];
+            const minFwdMm = validCols.length > 0 ? Math.min(...validCols) : (tof8Ok && tofPT >= 15 && tofPT < 3900 ? tofPT : 4000);
 
-            const usL = Number(data.us_l_mm !== undefined ? data.us_l_mm : (data.us ? data.us[0] : (data.ultra_mm || 0)));
-            const usR = Number(data.us_r_mm !== undefined ? data.us_r_mm : (data.us ? data.us[1] : 0));
+            const linkTypeStr = String(data.link_type || "");
+            const liveRpActive = (data.rp_alive === true) ||
+                (linkTypeStr !== "" && linkTypeStr !== "Initializing..." && !linkTypeStr.startsWith("Offline") && !(data.c3_linked && data.rp_alive === false));
 
-            if (valRangeEl) {
-                valRangeEl.innerText = `FL:${Math.round(tofFL / 10)} FR:${Math.round(tofFR / 10)} RL:${Math.round(tofRL / 10)} RR:${Math.round(tofRR / 10)} | L:${Math.round(usL / 10)} R:${Math.round(usR / 10)}cm`;
+            if (liveRpActive) {
+                currentTof8Cols = tof8Cols;
+                currentTof8MinMm = minFwdMm;
+                if (data.mag_heading !== undefined) lastMagRad = Number(data.mag_heading || 0.0);
+                if (valRangeEl) {
+                    valRangeEl.innerText = `L:${Math.round(tofL / 10)} R:${Math.round(tofR / 10)} RL:${Math.round(tofRL / 10)} RR:${Math.round(tofRR / 10)}cm`;
+                }
             }
 
             // Update Autonomous Navigation Engine State Badge (Dashboard + FPV HUD)
@@ -1970,7 +1831,7 @@
             }
 
             if (fpvSensors) {
-                fpvSensors.innerText = `FL:${Math.round(tofFL / 10)} FR:${Math.round(tofFR / 10)} RL:${Math.round(tofRL / 10)} RR:${Math.round(tofRR / 10)} | US L:${Math.round(usL / 10)} R:${Math.round(usR / 10)}cm`;
+                fpvSensors.innerText = `8x8:${minFwdMm < 3900 ? Math.round(minFwdMm / 10) + 'cm' : 'CLR'} | L:${Math.round(tofL / 10)} R:${Math.round(tofR / 10)} RL:${Math.round(tofRL / 10)} RR:${Math.round(tofRR / 10)}cm`;
             }
             if (fpvHd) {
                 const yDeg = data.yaw_deg !== undefined ? Number(data.yaw_deg).toFixed(1) : (data.hd !== undefined ? Number(data.hd).toFixed(1) : "--");
@@ -2007,104 +1868,81 @@
                 serverDotGeo.setDrawRange(0, count);
             }
 
-            // 1. Live 3D World Position Translation (Odometry)
-            lastTelemTime = performance.now();
-            simPosX = posY;  // In Three.js: +X is East (posY)
-            simPosZ = -posX; // In Three.js: -Z is North (posX)
-            if (pivotGroup) {
-                pivotGroup.position.x = simPosX;
-                pivotGroup.position.z = simPosZ;
+            if (liveRpActive) {
+                // 1. Live 3D World Position Translation (Odometry)
+                lastTelemTime = performance.now();
+                simPosX = posY;  // In Three.js: +X is East (posY)
+                simPosZ = -posX; // In Three.js: -Z is North (posX)
+                if (pivotGroup) {
+                    pivotGroup.position.x = simPosX;
+                    pivotGroup.position.z = simPosZ;
 
-                // Record dynamic trajectory trail
-                addTrailPoint(simPosX, simPosZ);
-            }
+                    // Record dynamic trajectory trail
+                    addTrailPoint(simPosX, simPosZ);
+                }
 
-            // 2. Live 3D Orientation & Attitude Rotation
-            if (roverMesh) {
-                let yDeg = 0.0, pDeg = 0.0, rDeg = 0.0;
-                if (data.pitch_deg !== undefined) pDeg = Number(data.pitch_deg);
-                else if (data.p !== undefined) pDeg = Number(data.p);
+                // 2. Live 3D Orientation & Attitude Rotation
+                if (roverMesh) {
+                    let yDeg = 0.0, pDeg = 0.0, rDeg = 0.0;
+                    if (data.pitch_deg !== undefined) pDeg = Number(data.pitch_deg);
+                    else if (data.p !== undefined) pDeg = Number(data.p);
 
-                if (data.roll_deg !== undefined) rDeg = Number(data.roll_deg);
-                else if (data.r !== undefined) rDeg = Number(data.r);
+                    if (data.roll_deg !== undefined) rDeg = Number(data.roll_deg);
+                    else if (data.r !== undefined) rDeg = Number(data.r);
 
-                if (data.yaw_deg !== undefined) yDeg = Number(data.yaw_deg);
-                else if (data.hd !== undefined) yDeg = Number(data.hd);
-                else if (data.yaw !== undefined) yDeg = Number(data.yaw) * 180 / Math.PI;
+                    if (data.yaw_deg !== undefined) yDeg = Number(data.yaw_deg);
+                    else if (data.hd !== undefined) yDeg = Number(data.hd);
+                    else if (data.yaw !== undefined) yDeg = Number(data.yaw) * 180 / Math.PI;
 
-                targetSimYaw = -yDeg * Math.PI / 180.0;
-                currentPitchRad = pDeg * Math.PI / 180.0;
-                currentRollRad = -rDeg * Math.PI / 180.0;
+                    targetSimYaw = -yDeg * Math.PI / 180.0;
+                    currentPitchRad = pDeg * Math.PI / 180.0;
+                    currentRollRad = -rDeg * Math.PI / 180.0;
 
-                roverMesh.rotation.order = 'YXZ';
-                roverMesh.rotation.y = simYaw;
-                roverMesh.rotation.x = currentPitchRad;
-                roverMesh.rotation.z = currentRollRad;
+                    roverMesh.rotation.order = 'YXZ';
+                    roverMesh.rotation.y = simYaw;
+                    roverMesh.rotation.x = currentPitchRad;
+                    roverMesh.rotation.z = currentRollRad;
 
-                // Continuously accumulate real-world 5x ToF + 2x Ultrasonic hits into persistent 3D map
-                const panRad = ((pan - 1500) / 500.0) * (Math.PI / 4);
-                update3DMapFromSensors(simPosX, simPosZ, targetSimYaw, tofFL, tofRL, usL, {
-                    fl: tofFL, fr: tofFR, rl: tofRL, rr: tofRR, pt: tofPT,
-                    usL: usL, usR: usR,
-                    panRad: panRad
-                });
+                    // Continuously accumulate real-world 4x VL53L0X + 8x8 Mast hits into persistent 3D map
+                    update3DMapFromSensors(simPosX, simPosZ, targetSimYaw, tofL, tofR, tofRL, tofRR, tof8Ok ? tof8Cols : null);
 
-                // Project Live Rover IMU Coordinates onto HUD
-                if (hudYawEl) {
-                    const dispPitch = -pDeg;
-                    let hudStr = `Y:${yDeg.toFixed(1)}° P:${dispPitch >= 0 ? '+' : ''}${dispPitch.toFixed(1)}° R:${rDeg >= 0 ? '+' : ''}${rDeg.toFixed(1)}°`;
-                    const a = data.a || data.accel;
-                    const g = data.g || data.gyro;
-                    if (a && a.length >= 3) {
-                        hudStr += ` | A:[${Number(a[0]).toFixed(1)},${Number(a[1]).toFixed(1)},${Number(a[2]).toFixed(1)}]`;
+                    // Project Live Rover IMU Coordinates onto HUD
+                    if (hudYawEl) {
+                        const dispPitch = -pDeg;
+                        let hudStr = `Y:${yDeg.toFixed(1)}° P:${dispPitch >= 0 ? '+' : ''}${dispPitch.toFixed(1)}° R:${rDeg >= 0 ? '+' : ''}${rDeg.toFixed(1)}°`;
+                        const a = data.a || data.accel;
+                        const g = data.g || data.gyro;
+                        if (a && a.length >= 3) {
+                            hudStr += ` | A:[${Number(a[0]).toFixed(1)},${Number(a[1]).toFixed(1)},${Number(a[2]).toFixed(1)}]`;
+                        }
+                        if (g && g.length >= 3) {
+                            hudStr += ` | G:[${Number(g[0]).toFixed(2)},${Number(g[1]).toFixed(2)},${Number(g[2]).toFixed(2)}]`;
+                        }
+                        hudYawEl.textContent = hudStr;
                     }
-                    if (g && g.length >= 3) {
-                        hudStr += ` | G:[${Number(g[0]).toFixed(2)},${Number(g[1]).toFixed(2)},${Number(g[2]).toFixed(2)}]`;
-                    }
-                    hudYawEl.textContent = hudStr;
+                }
+
+                // 3. Dynamic Obstacle Sensor Visualizations (4x VL53L0X + 8x8 Mast ToF Rays)
+                const updateTofBeam = (mesh, distMm, baseHex = 0x10b981) => {
+                    if (!mesh) return;
+                    const valid = (distMm >= 25 && distMm < 3900);
+                    const distM = Math.max(0.05, Math.min(2.0, (valid ? distMm : 1800) / 1000.0));
+                    mesh.scale.set(1, 1, distM / 0.5);
+                    const isWarn = (valid && distMm < 250);
+                    mesh.material.color.setHex(isWarn ? 0xef4444 : baseHex);
+                };
+                updateTofBeam(tofLRay,  tofL,  0x38bdf8);
+                updateTofBeam(tofRRay,  tofR,  0x38bdf8);
+                updateTofBeam(tofRLRay, tofRL, 0x10b981);
+                updateTofBeam(tofRRRay, tofRR, 0x10b981);
+                for (let c = 0; c < tof8Rays.length; c++) {
+                    updateTofBeam(tof8Rays[c], tof8Ok ? tof8Cols[c] : 4000, 0x10b981);
                 }
             }
 
-            // 3. Dynamic Obstacle Sensor Visualizations (2x Ultrasonic Cones + 5x ToF Beams)
-            const updateUsCone = (cone, disc, distMm) => {
-                if (!cone) return;
-                const distM = Math.max(0.06, Math.min(2.5, (distMm > 0 ? distMm : 2000) / 1000.0));
-                cone.scale.set(distM, distM, distM);
-                if (disc) disc.position.z = -distM * 0.5;
-                const isWarn = (distMm > 0 && distMm < 350);
-                const isCrit = (distMm > 0 && distMm < 180);
-                const col = isCrit ? 0xef4444 : (isWarn ? 0xf59e0b : 0x38bdf8);
-                cone.material.color.setHex(col);
-                if (disc) disc.material.color.setHex(col);
-            };
-            updateUsCone(usLeftCone, usLeftDisc, usL);
-            updateUsCone(usRightCone, usRightDisc, usR);
-
-            const updateTofBeam = (mesh, distMm) => {
-                if (!mesh) return;
-                const distM = Math.max(0.05, Math.min(1.5, (distMm > 0 ? distMm : 1200) / 1000.0));
-                mesh.scale.set(1, 1, distM / 0.5);
-                const isWarn = (distMm > 0 && distMm < 250);
-                mesh.material.color.setHex(isWarn ? 0xef4444 : 0x10b981);
-            };
-            updateTofBeam(tofFLRay, tofFL);
-            updateTofBeam(tofFRRay, tofFR);
-            updateTofBeam(tofRLRay, tofRL);
-            updateTofBeam(tofRRRay, tofRR);
-            updateTofBeam(tofPTRay, tofPT);
-
-            if (tofPTRay) {
-                const panAngleRad = ((pan - 1500) / 500.0) * (Math.PI / 4);
-                const tiltAngleRad = -((tilt - 1500) / 500.0) * (Math.PI / 6);
-                tofPTRay.rotation.y = panAngleRad;
-                tofPTRay.rotation.x = tiltAngleRad;
-            }
-
-            // 4. Dynamic Voice DOA & HLK-LD2402 Radar Visualizations
+            // 4. Dynamic Voice DOA & 8x8 Mast Stat Card Visualizations
             if (data.doa_deg !== undefined) currentDoaDeg = Number(data.doa_deg);
             if (data.doa_conf !== undefined) currentDoaConf = Number(data.doa_conf);
-            if (data.radar_pres !== undefined) currentRadarPres = Boolean(data.radar_pres);
-            if (data.radar_mm !== undefined) currentRadarMm = Number(data.radar_mm);
             if (data.voice_state !== undefined) currentVoiceState = String(data.voice_state);
 
             const valVoice = document.getElementById('val-voice');
@@ -2112,28 +1950,19 @@
                 valVoice.innerText = `${currentDoaDeg >= 0 ? '+' : ''}${currentDoaDeg.toFixed(1)}° (${Math.round(currentDoaConf * 100)}%)`;
                 valVoice.style.color = currentDoaConf > 0.35 ? '#00e5ff' : '#94a3b8';
             }
-            const valRadar = document.getElementById('val-radar');
-            if (valRadar) {
-                if (currentRadarPres) {
-                    valRadar.innerText = `HUMAN (${(currentRadarMm / 1000).toFixed(2)}m)`;
-                    valRadar.style.color = '#ef4444';
+            const valTof8El = document.getElementById('val-tof8') || document.getElementById('val-radar');
+            if (valTof8El && liveRpActive) {
+                if (!tof8Ok) {
+                    valTof8El.innerText = '8x8:NO LOCK';
+                    valTof8El.style.color = '#f59e0b';
+                } else if (minFwdMm < 3900) {
+                    const l8 = Math.round(Math.min(...tof8Cols.slice(0, 4)) / 10);
+                    const r8 = Math.round(Math.min(...tof8Cols.slice(4, 8)) / 10);
+                    valTof8El.innerText = `FWD:${Math.round(minFwdMm / 10)}cm (L:${l8} R:${r8})`;
+                    valTof8El.style.color = minFwdMm < 250 ? '#ef4444' : (minFwdMm < 550 ? '#f59e0b' : '#10b981');
                 } else {
-                    valRadar.innerText = 'CLEAR';
-                    valRadar.style.color = '#10b981';
-                }
-            }
-
-            if (radarTargetMesh && radarConeMesh) {
-                if (currentRadarPres) {
-                    radarTargetMesh.visible = true;
-                    const dM = Math.max(0.15, Math.min(6.0, (currentRadarMm > 0 ? currentRadarMm : 1000) / 1000.0));
-                    radarTargetMesh.position.set(0, 0.06, -0.11 - dM);
-                    radarConeMesh.material.color.setHex(0xef4444);
-                    radarConeMesh.material.opacity = 0.28;
-                } else {
-                    radarTargetMesh.visible = false;
-                    radarConeMesh.material.color.setHex(0xf59e0b);
-                    radarConeMesh.material.opacity = 0.12;
+                    valTof8El.innerText = 'FWD:--cm';
+                    valTof8El.style.color = '#94a3b8';
                 }
             }
 
@@ -2148,320 +1977,15 @@
                 }
             }
 
-            // Bind Pi 3B+ 5MP Camera & UART Telemetry
-            if (data.pi_cam) {
-                updatePiCamTelemetry(data.pi_cam);
-            }
         };
 
-        
-        let currentCamRes = '1280x720';
-        function changeCamResolution(newRes) {
-            currentCamRes = newRes;
-            console.log('[CAM] Changing resolution to:', newRes);
-            const img = document.getElementById('picam-stream-img');
-            if (img) {
-                img.src = 'http://192.168.0.103:8081/stream?res=' + newRes + '&t=' + Date.now();
-            }
-            fetch((window.FLEET_CONFIG ? window.FLEET_CONFIG.getMecanumHttpBase() : '') + '/api/pi_cam/resolution?res=' + encodeURIComponent(newRes)).catch(e => console.warn('Res notify error:', e));
-        }
-
-        function togglePiCamCard() {
-            const body = document.getElementById('picam-body');
-            const btn = document.getElementById('picam-collapse-btn');
-            if (body) {
-                const isHidden = body.style.display === 'none';
-                body.style.display = isHidden ? 'flex' : 'none';
-                if (btn) btn.innerText = isHidden ? '▼' : '▲';
-            }
-        }
-
-        // Pi 3B+ Camera Watchdog & Auto-Reconnect
-        let piCamLastSeen = 0;
-        let piCamLastUartTx = -1;
-        let piCamLastFrameSeq = -1;
-        let piCamLastAdvanceTime = 0;
-        let piCamWasOffline = true;
-        let piCamLastReload = 0;
-        let piCamReconnectInterval = null;
-
-        function reloadPiCamStreams() {
-            const now = Date.now();
-            if (now - piCamLastReload < 1900) return;
-            piCamLastReload = now;
-
-            const cacheBustUrl = (window.piCamStreamUrl ? window.piCamStreamUrl + '?t=' : 'http://192.168.0.108:8081/stream?t=') + now;
-            const img = document.getElementById('picam-stream-img');
-            const placeholder = document.getElementById('picam-placeholder');
-            if (img) {
-                img.style.display = 'block';
-                img.src = cacheBustUrl;
-            }
-            if (placeholder && img && img.naturalWidth > 0) {
-                placeholder.style.display = 'none';
-            }
-            const modal = document.getElementById('fpv-modal');
-            if (modal && modal.style.display === 'flex') {
-                const fpvImg = document.getElementById('fpv-stream-img');
-                if (fpvImg) {
-                    fpvImg.style.display = 'block';
-                    fpvImg.src = cacheBustUrl;
-                }
-            }
-        }
-
-        let piCamPollBusy = false;
-        let piCamPollFails = 0;
-        let piCamPrevBlobUrl = null;
-        async function piCamPollOnce() {
-            if (piCamPollBusy) return;
-            piCamPollBusy = true;
-            const ctrl = new AbortController();
-            const timer = setTimeout(() => ctrl.abort(), 1500);
-            try {
-                const resp = await fetch((window.FLEET_CONFIG ? window.FLEET_CONFIG.getMecanumHttpBase() : '') + '/api/pi_cam/snapshot?t=' + Date.now(), { signal: ctrl.signal, cache: 'no-store' });
-                const blob = await resp.blob();
-                if (!resp.ok || blob.size < 500) throw new Error('empty');
-                const url = URL.createObjectURL(blob);
-                const targets = [document.getElementById('picam-stream-img')];
-                const modal = document.getElementById('fpv-modal');
-                if (modal && modal.style.display === 'flex') targets.push(document.getElementById('fpv-stream-img'));
-                targets.forEach(t => { if (t) { t.style.display = 'block'; t.src = url; } });
-                const ph = document.getElementById('picam-placeholder');
-                if (ph) ph.style.display = 'none';
-                if (piCamPrevBlobUrl) setTimeout(u => URL.revokeObjectURL(u), 500, piCamPrevBlobUrl);
-                piCamPrevBlobUrl = url;
-                piCamPollFails = 0;
-            } catch (e) {
-                piCamPollFails++;
-                if (piCamPollFails >= 5) {
-                    const img = document.getElementById('picam-stream-img');
-                    const ph = document.getElementById('picam-placeholder');
-                    if (img) img.style.display = 'none';
-                    if (ph) ph.style.display = 'flex';
-                }
-            } finally {
-                clearTimeout(timer);
-                piCamPollBusy = false;
-            }
-        }
-        setInterval(piCamPollOnce, 80);
-        piCamPollOnce();
-
-        function startPiCamAutoReconnect() {
-            const img = document.getElementById('picam-stream-img');
-            if (img && img.naturalWidth > 0 && !piCamWasOffline) return;
-
-            reloadPiCamStreams();
-            if (piCamReconnectInterval) return;
-            piCamReconnectInterval = setInterval(() => {
-                const img = document.getElementById('picam-stream-img');
-                const isLive = img && img.naturalWidth > 0 && img.style.display !== 'none';
-
-                if (isLive && !piCamWasOffline) {
-                    clearInterval(piCamReconnectInterval);
-                    piCamReconnectInterval = null;
-                    const placeholder = document.getElementById('picam-placeholder');
-                    if (placeholder) placeholder.style.display = 'none';
-                    return;
-                }
-
-                if (img && img.naturalWidth > 0 && !piCamWasOffline) return;
-                reloadPiCamStreams();
-            }, 2000);
-        }
-
-        function handlePiCamError(img) {
-            if (img && img.naturalWidth > 0 && !piCamWasOffline) return;
-            const placeholder = document.getElementById('picam-placeholder');
-            if (placeholder && (!img || img.naturalWidth === 0)) placeholder.style.display = 'flex';
-            if (img && img.naturalWidth === 0) img.style.display = 'none';
-            piCamWasOffline = true;
-            startPiCamAutoReconnect();
-        }
-
-        function togglePiCamFullscreen(e) {
-            if (e) e.stopPropagation();
-            const modal = document.getElementById('fpv-modal');
-            if (!modal) return;
-            const isVisible = modal.style.display === 'flex';
-            modal.style.display = isVisible ? 'none' : 'flex';
-            const fpvImg = document.getElementById('fpv-stream-img');
-            if (!isVisible) {
-                if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
-                document.body.focus();
-                if (fpvImg) {
-                    fpvImg.style.display = 'block';
-                    piCamPollOnce();
-                }
-            } else {
-                if (fpvImg) fpvImg.removeAttribute('src');
-            }
-        }
-
-        // Setup image onload handlers
-        window.addEventListener('DOMContentLoaded', () => {
-            const imgs = [
-                document.getElementById('picam-stream-img'),
-                document.getElementById('fpv-stream-img')
-            ].filter(Boolean);
-
-            imgs.forEach(img => {
-                img.onload = () => {
-                    if (img.naturalWidth > 0) {
-                        img.style.display = 'block';
-                        const placeholder = document.getElementById('picam-placeholder');
-                        if (placeholder) placeholder.style.display = 'none';
-                        if (piCamReconnectInterval && !piCamWasOffline) {
-                            clearInterval(piCamReconnectInterval);
-                            piCamReconnectInterval = null;
-                        }
-                    }
-                };
-            });
-        });
-
-        // Background Liveness Watchdog (every 2s)
-        setInterval(() => {
-            const now = Date.now();
-            const img = document.getElementById('picam-stream-img');
-            const placeholder = document.getElementById('picam-placeholder');
-
-            // Fallback status check if telemetry was quiet for > 2s
-            if (now - piCamLastSeen > 2000) {
-                fetch((window.FLEET_CONFIG ? window.FLEET_CONFIG.getMecanumHttpBase() : '') + '/api/pi_cam/status')
-                    .then(r => r.ok ? r.json() : null)
-                    .then(data => {
-                        if (data && Object.keys(data).length > 0) {
-                            updatePiCamTelemetry(data);
-                        }
-                    })
-                    .catch(() => {});
-            }
-
-            // Confirm feed liveness if decoding frames
-            if (img && img.naturalWidth > 0 && img.style.display !== 'none') {
-                if (placeholder && !piCamWasOffline) placeholder.style.display = 'none';
-            }
-
-            // If supposed to be online but stream has naturalWidth === 0 or failed silently
-            if (!piCamWasOffline && img && (img.naturalWidth === 0 || img.style.display === 'none')) {
-                startPiCamAutoReconnect();
-            }
-        }, 2000);
-
-        function updatePiCamTelemetry(cam) {
-            if (!cam) return;
-            const now = Date.now();
-            const gap = piCamLastSeen > 0 ? (now - piCamLastSeen) : 0;
-            const isOnline = !!cam.cam_online || (cam.last_seen && (now / 1000 - cam.last_seen < 4.0));
-
-            // Track uart_tx and frame counter progression to detect stalls / recoveries
-            let activityAdvanced = false;
-            if (cam.uart_tx !== undefined && cam.uart_tx !== null) {
-                if (cam.uart_tx !== piCamLastUartTx) {
-                    piCamLastUartTx = cam.uart_tx;
-                    activityAdvanced = true;
-                }
-            }
-            const frameSeq = cam.frame_seq !== undefined ? cam.frame_seq : (cam.frames !== undefined ? cam.frames : -1);
-            if (frameSeq >= 0) {
-                if (frameSeq !== piCamLastFrameSeq) {
-                    piCamLastFrameSeq = frameSeq;
-                    activityAdvanced = true;
-                }
-            }
-
-            // Check for activity stall recovery (stall > 3s followed by new frames/UART TX)
-            const stallGap = piCamLastAdvanceTime > 0 ? (now - piCamLastAdvanceTime) : 0;
-            const recoveredAfterStall = (activityAdvanced && stallGap > 3000 && isOnline);
-            if (activityAdvanced) {
-                piCamLastAdvanceTime = now;
-            }
-
-            // Detect recovery after a >3s gap or stall
-            const recoveredAfterGap = (gap > 3000 && isOnline);
-            const recoveredFromOffline = (piCamWasOffline && isOnline);
-
-            piCamLastSeen = now;
-            if (cam.stream_url) {
-                window.piCamStreamUrl = cam.stream_url;
-            }
-
-            const badge = document.getElementById('picam-badge');
-            const dot = document.getElementById('picam-status-dot');
-            const placeholder = document.getElementById('picam-placeholder');
-            const img = document.getElementById('picam-stream-img');
-
-            if (badge) {
-                badge.className = isOnline ? "badge online" : "badge offline";
-                badge.innerText = isOnline ? "ONLINE" : "OFFLINE";
-            }
-            if (dot) {
-                dot.style.background = isOnline ? "#10b981" : "#ef4444";
-                dot.style.boxShadow = isOnline ? "0 0 8px #10b981" : "0 0 8px #ef4444";
-            }
-
-            if (isOnline) {
-                if ((recoveredAfterGap || recoveredFromOffline || recoveredAfterStall) && (!img || img.naturalWidth === 0)) {
-                    if (img) img.style.display = 'block';
-                    if (placeholder) placeholder.style.display = 'none';
-                    startPiCamAutoReconnect();
-                } else if (img && img.naturalWidth > 0) {
-                    img.style.display = 'block';
-                    if (placeholder) placeholder.style.display = 'none';
-                    if (piCamReconnectInterval) {
-                        clearInterval(piCamReconnectInterval);
-                        piCamReconnectInterval = null;
-                    }
-                }
-                piCamWasOffline = false;
-            } else {
-                piCamWasOffline = true;
-                if (!img || img.naturalWidth === 0) {
-                    if (placeholder) placeholder.style.display = 'flex';
-                    if (img) img.style.display = 'none';
-                    startPiCamAutoReconnect();
-                }
-            }
-
-            const elFps = document.getElementById('picam-fps-badge');
-            if (elFps && cam.fps !== undefined) elFps.innerText = Number(cam.fps).toFixed(1) + " FPS";
-
-            const elTemp = document.getElementById('picam-temp-badge');
-            if (elTemp && cam.cpu_temp_c !== undefined) elTemp.innerText = Number(cam.cpu_temp_c).toFixed(1) + " °C";
-
-            const elHead = document.getElementById('picam-heading-sugg');
-            if (elHead && cam.clear_heading_deg !== undefined) elHead.innerText = "Clear: " + Number(cam.clear_heading_deg).toFixed(1) + "°";
-
-            const elCpu = document.getElementById('picam-hw-cpu');
-            if (elCpu && cam.cpu_usage !== undefined) elCpu.innerText = Number(cam.cpu_usage).toFixed(1) + "%";
-
-            const elRam = document.getElementById('picam-hw-ram');
-            if (elRam && cam.mem_avail_mb !== undefined) elRam.innerText = Math.round(cam.mem_avail_mb) + " MB";
-
-            const elTx = document.getElementById('picam-hw-tx');
-            if (elTx && cam.uart_tx !== undefined) elTx.innerText = cam.uart_tx;
-
-            const elRx = document.getElementById('picam-hw-rx');
-            if (elRx && cam.uart_rx !== undefined) elRx.innerText = cam.uart_rx;
-
-            function updateSectorBar(barId, valId, distMm) {
-                const bar = document.getElementById(barId);
-                const val = document.getElementById(valId);
-                const d = Math.max(0, Math.min(2000, Number(distMm !== undefined ? distMm : 2000)));
-                const pct = Math.round((d / 2000) * 100);
-                if (val) val.innerText = d + "mm";
-                if (bar) {
-                    bar.style.width = pct + "%";
-                    if (d < 350) bar.style.backgroundColor = "#ef4444";
-                    else if (d < 700) bar.style.backgroundColor = "#f59e0b";
-                    else bar.style.backgroundColor = "#10b981";
-                }
-            }
-
-            updateSectorBar('picam-bar-l', 'picam-bar-l-val', cam.vis_l_mm);
-            updateSectorBar('picam-bar-f', 'picam-bar-f-val', cam.vis_f_mm);
-            updateSectorBar('picam-bar-r', 'picam-bar-r-val', cam.vis_r_mm);
-        }
+        // Pi 3B+ / Arducam removed: no camera polling
+        function changeCamResolution() {}
+        function togglePiCamCard() {}
+        function reloadPiCamStreams() {}
+        function piCamPollOnce() {}
+        function startPiCamAutoReconnect() {}
+        function handlePiCamError() {}
+        function togglePiCamFullscreen() {}
+        function updatePiCamTelemetry() {}
 window.resizeMecanum3d = () => { window.dispatchEvent(new Event('resize')); };

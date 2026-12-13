@@ -13,8 +13,8 @@ This guide details the complete wiring for the upgraded Mecanum Rover:
 
 ```
                           ┌───────[ USB CDC to Pi ]───────┐
-             UART0 RX ◄───┤  1 [GP0]             [VBUS] 40├──► 5V (USB)
-             UART0 TX ───►┤  2 [GP1]             [VSYS] 39├──◄ 5V IN (Clean Logic BEC)
+             UART0 TX ───►┤  1 [GP0]             [VBUS] 40├──► 5V (USB)
+             UART0 RX ◄───┤  2 [GP1]             [VSYS] 39├──◄ 5V IN (Clean Logic BEC)
                    GND ───┤  3 [GND]              [GND] 38├─── GND
               I2C1 SDA ◄─►┤  4 [GP2]         [3V3_EN] 37│
               I2C1 SCL ───►┤  5 [GP3]        [3V3(OUT)] 36├──► 3.3V Sensor Rail (ToFs/IMU)
@@ -42,9 +42,8 @@ This guide details the complete wiring for the upgraded Mecanum Rover:
 
 > [!CAUTION]
 > **Ground Loop & Brownout Isolation**: Never power servos or high-draw motors from the Pico's 3.3V regulator!
-> * **5V Motor / Servo BEC (5V/3A)**: Powers motor driver $V_m / V_{cc}$ and the 2x MG90S servos.
-> * **5V Clean Logic BEC (5V/3A)**: Powers Pico `VSYS` (Pin 39), ESP32-C3 SuperMini `5V`, and Raspberry Pi 3B+ GPIO 5V.
-> * **Common Ground**: All GND pins across Pico, C3, Pi, motor drivers, sensors, and battery MUST be tied to a single central ground bus bar.
+> * **2S LiPo / BMS Direct to DRV8833 + 5V Buck to Pico**: Wire 2S BMS `+` to DRV8833 `VM` and the 5V Buck `IN+`. Wire the Buck `5V OUT` to Pico `VSYS` (Pin 39) and ESP32-C3 `5V`.
+> * **Common Star Ground (MANDATORY between Pico & DRV8833)**: Connect 2S BMS `B-` (`-`), DRV8833 `GND`, Buck `GND`, Pico `GND`, and ESP32-C3 `GND` to a single star ground bus bar. **Never omit the GND connection between Pico and DRV8833**: `GP8..GP15` PWM signals need a shared 0V reference to switch the H-bridges, while star-routing keeps high motor currents off the Pico's logic ground traces.
 
 ---
 
@@ -145,8 +144,8 @@ Mounted on the chassis horizontal center line at $y = \pm 51.5\text{ mm}$, $z = 
 | **5V** | 5V Clean Bus | Power input |
 | **GND** | System Ground | Ground reference |
 | **GPIO 5** | WS2812 DIN (via 330Ω resistor) | 40x Status LEDs data |
-| **GPIO 20 (RX)** | **Pico GP1 (UART0 TX)** (Pin 2) | Telemetry / Command @ 921,600 baud |
-| **GPIO 21 (TX)** | **Pico GP0 (UART0 RX)** (Pin 1) | Telemetry / Command @ 921,600 baud |
+| **GPIO 20 (RX)** | **Pico GP0 (UART0 TX)** (Pin 1) | Telemetry (Pico -> C3) @ 921,600 baud |
+| **GPIO 21 (TX)** | **Pico GP1 (UART0 RX)** (Pin 2) | Commands (C3 -> Pico) @ 921,600 baud |
 
 ---
 

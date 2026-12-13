@@ -40,6 +40,13 @@ struct RemoteTelemetry {
   float vbat = 4.0f;
   int vbatPct = 95;
   bool linked = false;
+  bool c3Linked = false;
+  bool rpAlive = false;
+  unsigned long lastC3AckMs = 0;
+  uint16_t mecUsMm[2] = {0, 0};
+  uint16_t mecTofMm[5] = {0, 0, 0, 0, 0};
+  uint16_t mecColMin[8] = {4000,4000,4000,4000,4000,4000,4000,4000};
+  bool mecTof8Ok = false;
   int16_t roverHeading = 0;
   uint8_t roverMode = MODE_TANK;
   uint8_t roverSpeed = 60;
@@ -88,7 +95,7 @@ struct RemoteTelemetry {
   int16_t wheelMmS[4] = {0, 0, 0, 0};
   float posCm[2] = {0, 0};
   uint8_t calFlags = 0, magCoverage = 0;
-  uint8_t autoState = 0;       // Autonomous Navigation State (0..11)
+  uint8_t autoState = 0;       // Autonomous Navigation State (0..15)
 
   // 6-DOF Robotic Arm Telemetry & State (Physical Arm Digital Twin)
   bool armLinked = false;

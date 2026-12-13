@@ -23,6 +23,7 @@ public:
   int8_t rot_sign = 1;
   uint16_t min_duty = 38000;
   float accel = 25.0f;
+  float accel_mult = 1.0f;
   uint16_t spin_ms = 1400;
 
   float target[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
@@ -82,6 +83,12 @@ public:
   }
 
   void mix(float x, float y, float z, float spd, float out[4]) {
+    if (!isfinite(x)) x = 0.0f;
+    if (!isfinite(y)) y = 0.0f;
+    if (!isfinite(z)) z = 0.0f;
+    if (!isfinite(spd)) spd = 0.0f;
+    if (spd < 0.0f) spd = 0.0f;
+    else if (spd > 100.0f) spd = 100.0f;
     x *= (float)strafe_sign;
     z *= (float)rot_sign;
 
@@ -107,6 +114,10 @@ public:
     }
   }
 
+  void setTempAccelMult(float mult) {
+    accel_mult = (mult < 0.35f) ? 0.35f : ((mult > 4.0f) ? 4.0f : mult);
+  }
+
   void setDrive(float x, float y, float z, float spd) {
     if (macro_active) return; // Do not interrupt running macro unless stop requested
     last_cmd_ms = millis();
@@ -120,11 +131,26 @@ public:
   void setSingleWheel(uint8_t wheel_idx, float speed) {
     if (macro_active) return;
     last_cmd_ms = millis();
+    if (!isfinite(speed)) speed = 0.0f;
+    if (speed < -100.0f) speed = -100.0f;
+    else if (speed > 100.0f) speed = 100.0f;
     for (int i = 0; i < 4; i++) {
       target[i] = 0.0f;
     }
     if (wheel_idx < 4) {
       target[wheel_idx] = speed;
+    }
+  }
+
+  void setRawMotors(const float spd[4]) {
+    if (macro_active) return;
+    last_cmd_ms = millis();
+    for (int i = 0; i < 4; i++) {
+      float v = spd[i];
+      if (!isfinite(v)) v = 0.0f;
+      if (v < -100.0f) v = -100.0f;
+      else if (v > 100.0f) v = 100.0f;
+      target[i] = v;
     }
   }
 
@@ -195,12 +221,14 @@ public:
     }
 
     // Slew rate ramp current speeds toward target
+    float eff_accel = accel * accel_mult;
+    if (eff_accel < 1.0f) eff_accel = 1.0f;
     for (int i = 0; i < 4; i++) {
       float d = target[i] - current[i];
-      if (fabsf(d) <= accel) {
+      if (fabsf(d) <= eff_accel) {
         current[i] = target[i];
       } else {
-        current[i] += (d > 0.0f) ? accel : -accel;
+        current[i] += (d > 0.0f) ? eff_accel : -eff_accel;
       }
       driveRaw(i, current[i]);
     }
@@ -216,8 +244,10 @@ public:
 private:
   void driveRaw(uint8_t i, float speed) {
     if (i >= 4) return;
+    if (!isfinite(speed)) speed = 0.0f;
     speed *= (float)invert[i];
     float a = fabsf(speed);
+    if (a > 100.0f) a = 100.0f;
 
     if (a < 2.0f) {
       analogWrite(pairs[i].fwd_pin, 0);

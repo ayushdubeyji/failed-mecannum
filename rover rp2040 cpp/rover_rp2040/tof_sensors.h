@@ -4,15 +4,24 @@
 #include <Adafruit_VL53L0X.h>
 #include <pico/mutex.h>
 #include "pins.h"
+#include "i2c_mux.h"
+#include "tof_projection_mecanum.h"
+#include "src/vl53l5cx/SparkFun_VL53L5CX_Library.h"
 
-class SensorChannel {
-public:
+namespace MuxToFInternal {
+  inline TcaMux *g_mux = nullptr;
+  inline bool selectCh4Hook(TwoWire &wire) {
+    return (g_mux != nullptr) ? g_mux->selectUnchecked(wire, MUX_CH_TOF_8X8) : true;
+  }
+}
+
+struct VL0XChannel {
   Adafruit_VL53L0X sensor;
-  uint8_t xshut_pin = 0;
-  uint8_t i2c_addr = 0;
+  uint8_t mux_ch = 0;
   bool ready = false;
   uint16_t mm = 0;
   uint32_t last_read_ms = 0;
+  uint32_t sample_seq = 0;
   uint16_t buf[5] = {0, 0, 0, 0, 0};
   uint8_t idx = 0;
   uint8_t count = 0;
@@ -20,214 +29,293 @@ public:
   uint8_t misses = 0;
 };
 
-class DualToFDriver {
+class MuxToFSuite {
 public:
-  SensorChannel channels[5];
-  uint16_t us_mm[2] = {0, 0}; // [0]=Left, [1]=Right
-  uint32_t last_us_ms = 0;
-  uint8_t active_us = 0;
-  uint32_t last_retry_ms = 0;
+  // Perimeter 4x VL53L0X: [0]=Left (CH0 +90), [1]=Right (CH1 -90), [2]=RL (CH2 +135), [3]=RR (CH3 -135)
+  VL0XChannel side[4];
 
-  // Backwards compatibility references and variables
-  Adafruit_VL53L0X &tof_front;
-  Adafruit_VL53L0X &tof_rear;
-  bool front_ready = false;
-  bool rear_ready = false;
-  uint16_t front_mm = 0;
-  uint16_t rear_mm = 0;
+  // Forward 8x8 Mast VL53L5CX (CH4)
+  SparkFun_VL53L5CX imager;
+  VL53L5CX_ResultsData results;
+  bool tof8_ready = false;
+  bool tof8_uploading = false;
+  uint16_t tof8_mm[64];
+  uint16_t col_min_mm[8];
+  uint16_t min_front_mm = TofProjectionMecanum::TOF_INVALID_MM;
+  uint16_t front_left_zone_mm = TofProjectionMecanum::TOF_INVALID_MM;
+  uint16_t front_right_zone_mm = TofProjectionMecanum::TOF_INVALID_MM;
+  uint16_t left_clear_mm = TofProjectionMecanum::TOF_INVALID_MM;
+  uint16_t right_clear_mm = TofProjectionMecanum::TOF_INVALID_MM;
+  uint32_t tof8_last_frame_ms = 0;
+  uint32_t tof8_frame_count = 0;
+  uint32_t tof8_dropouts = 0;
+  uint8_t tof8_read_fails = 0;
 
-  DualToFDriver() : tof_front(channels[0].sensor), tof_rear(channels[2].sensor) {
-    channels[0].xshut_pin = PIN_TOF_FL_XSHUT; channels[0].i2c_addr = TOF_ADDR_FL;
-    channels[1].xshut_pin = PIN_TOF_FR_XSHUT; channels[1].i2c_addr = TOF_ADDR_FR;
-    channels[2].xshut_pin = PIN_TOF_RL_XSHUT; channels[2].i2c_addr = TOF_ADDR_RL;
-    channels[3].xshut_pin = PIN_TOF_RR_XSHUT; channels[3].i2c_addr = TOF_ADDR_RR;
-    channels[4].xshut_pin = PIN_TOF_PT_XSHUT; channels[4].i2c_addr = TOF_ADDR_PT;
+  uint32_t last_l0x_retry_ms = 0;
+  uint32_t last_l5_retry_ms = 0;
+  uint32_t l5_retry_backoff_ms = 2500u;
+
+  MuxToFSuite() {
+    side[0].mux_ch = MUX_CH_TOF_LEFT;
+    side[1].mux_ch = MUX_CH_TOF_RIGHT;
+    side[2].mux_ch = MUX_CH_TOF_RL;
+    side[3].mux_ch = MUX_CH_TOF_RR;
+    for (int i = 0; i < 64; ++i) tof8_mm[i] = TofProjectionMecanum::TOF_INVALID_MM;
+    for (int c = 0; c < 8; ++c) col_min_mm[c] = TofProjectionMecanum::TOF_INVALID_MM;
   }
 
-  void begin(TwoWire &wire, mutex_t *i2c_lock = nullptr) {
-    for (int i = 0; i < 5; i++) {
-      pinMode(channels[i].xshut_pin, OUTPUT);
-    }
-    pinMode(PIN_US_L_TRIG, OUTPUT);
-    pinMode(PIN_US_L_ECHO, INPUT);
-    pinMode(PIN_US_R_TRIG, OUTPUT);
-    pinMode(PIN_US_R_ECHO, INPUT);
-    digitalWrite(PIN_US_L_TRIG, LOW);
-    digitalWrite(PIN_US_R_TRIG, LOW);
-
-    initSensors(wire, i2c_lock);
+  void bindBus(TcaMux *mux, mutex_t *i2c_lock) {
+    mux_ = mux;
+    MuxToFInternal::g_mux = mux;
+    SparkFun_VL53L5CX_IO::s_busMutex = i2c_lock;
+    SparkFun_VL53L5CX_IO::s_preTransferHook = MuxToFInternal::selectCh4Hook;
   }
 
-  void initSensors(TwoWire &wire, mutex_t *i2c_lock = nullptr) {
-    // 1. Reset all 5 ToF sensors
-    for (int i = 0; i < 5; i++) {
-      channels[i].ready = false;
-      digitalWrite(channels[i].xshut_pin, LOW);
-    }
-    delay(30);
-
-    // 2. Sequentially power up and initialize each ToF sensor with its designated address
-    for (int i = 0; i < 5; i++) {
-      digitalWrite(channels[i].xshut_pin, HIGH);
-      delay(25);
-      if (i2c_lock) mutex_enter_blocking(i2c_lock);
-      channels[i].ready = channels[i].sensor.begin(channels[i].i2c_addr, false, &wire);
-      if (channels[i].ready) {
-        channels[i].sensor.configSensor(Adafruit_VL53L0X::VL53L0X_SENSE_LONG_RANGE);
-        channels[i].sensor.startRangeContinuous(30);
-        channels[i].last_read_ms = millis();
-      }
-      if (i2c_lock) mutex_exit(i2c_lock);
-
-      if (!channels[i].ready) {
-        digitalWrite(channels[i].xshut_pin, LOW);
-      }
-    }
-
-    front_ready = channels[0].ready;
-    rear_ready = channels[2].ready;
-    last_retry_ms = millis();
+  void begin(TwoWire &wire, TcaMux *mux, mutex_t *i2c_lock) {
+    bindBus(mux, i2c_lock);
+    initSideSensors(wire, i2c_lock, false);
+    initMatrix8x8(wire, i2c_lock);
   }
 
-  // Non-blocking poll routine (called ~35 Hz from Core 1)
-  void update(TwoWire &wire, uint32_t now, mutex_t *i2c_lock = nullptr) {
-    bool any_offline = false;
-
-    // 1. Stall Detection (> 2500 ms without completed range)
-    for (int i = 0; i < 5; i++) {
-      if (channels[i].ready && (now - channels[i].last_read_ms > 2500)) {
-        channels[i].ready = false;
-        channels[i].mm = 0;
-        channels[i].count = 0;
-        channels[i].idx = 0;
+  bool initOneSideSensor(TwoWire &wire, mutex_t *i2c_lock, int i, bool only_missing = false) {
+    if (i < 0 || i >= 4) return false;
+    if (only_missing && side[i].ready) return true;
+    side[i].ready = false;
+    bool ok = false;
+    {
+      ScopedMuxLock lk(i2c_lock, mux_, wire, (int8_t)side[i].mux_ch);
+      if (lk.ok) {
+        wire.beginTransmission(0x29);
+        if (wire.endTransmission() == 0) {
+          wire.beginTransmission(0x29);
+          wire.write((uint8_t)0xC0);
+          uint8_t model_id = 0;
+          if (wire.endTransmission(false) == 0 && wire.requestFrom((uint8_t)0x29, (uint8_t)1) == 1) {
+            model_id = wire.read();
+          }
+          if (model_id == 0xEE && side[i].sensor.begin(0x29, false, &wire)) {
+            side[i].sensor.configSensor(Adafruit_VL53L0X::VL53L0X_SENSE_HIGH_SPEED);
+            side[i].sensor.startRangeContinuous(50);
+            side[i].ready = true;
+            side[i].last_read_ms = millis();
+            side[i].misses = 0;
+            ok = true;
+          }
+        }
       }
-      if (!channels[i].ready) {
-        any_offline = true;
+    }
+    if (SparkFun_VL53L5CX_IO::s_keepaliveHook != nullptr) {
+      SparkFun_VL53L5CX_IO::s_keepaliveHook();
+    }
+    last_l0x_retry_ms = millis();
+    return ok;
+  }
+
+  void initSideSensors(TwoWire &wire, mutex_t *i2c_lock, bool only_missing) {
+    if (mux_) mux_->invalidate();
+    for (int i = 0; i < 4; ++i) {
+      if (only_missing && side[i].ready) continue;
+      initOneSideSensor(wire, i2c_lock, i, only_missing);
+      delay(15);
+    }
+    last_l0x_retry_ms = millis();
+  }
+
+  bool initMatrix8x8(TwoWire &wire, mutex_t *i2c_lock) {
+    tof8_ready = false;
+    auto bumpBackoff = [this]() {
+      last_l5_retry_ms = millis();
+      l5_retry_backoff_ms = (l5_retry_backoff_ms < 5000u) ? 5000u : (l5_retry_backoff_ms * 2u);
+      if (l5_retry_backoff_ms > 30000u) l5_retry_backoff_ms = 30000u;
+    };
+    bool ch4_acked = false;
+    {
+      if (mux_) mux_->invalidate();
+      ScopedMuxLock lk(i2c_lock, mux_, wire, MUX_CH_TOF_8X8);
+      if (!lk.ok) {
+        bumpBackoff();
+        return false;
+      }
+      wire.beginTransmission(0x29);
+      if (wire.endTransmission() != 0) {
+        // Fast abort if CH4 NACKs 0x29 while mux is alive and SDA is idle HIGH
+        if (digitalRead(PIN_I2C1_SDA) == LOW && mux_) {
+          mux_->recoverBus(wire, PIN_I2C1_SDA, PIN_I2C1_SCL);
+          if (mux_->selectUnchecked(wire, MUX_CH_TOF_8X8)) {
+            wire.beginTransmission(0x29);
+            ch4_acked = (wire.endTransmission() == 0);
+          }
+        }
+        if (!ch4_acked) {
+          bumpBackoff();
+          return false;
+        }
+      }
+      ch4_acked = true;
+    }
+
+    if (tof8_dropouts > 0 && mux_) {
+      uint32_t clk = (tof8_dropouts >= 3) ? 100000u : ((tof8_dropouts >= 2) ? 150000u : 250000u);
+      mux_->clock_hz = clk;
+      ScopedMuxLock lk(i2c_lock, mux_, wire, MUX_CH_TOF_8X8);
+      wire.setClock(clk);
+    }
+
+    tof8_uploading = true;
+    // begin() transfers ~84KB ULD firmware across 64-byte mutexed chunks so Core 0 AHRS stays responsive
+    bool ok = imager.begin(0x29, wire);
+    tof8_uploading = false;
+    if (!ok) {
+      if (ch4_acked) tof8_dropouts++;
+      bumpBackoff();
+      return false;
+    }
+
+    imager.setWireMaxPacketSize(64);
+    bool prof_ok = true;
+    prof_ok &= imager.setResolution(VL53L5CX_RESOLUTION_8X8);
+    prof_ok &= imager.setRangingFrequency(15);
+    prof_ok &= imager.setSharpenerPercent(20u);
+    prof_ok &= imager.startRanging();
+    if (!prof_ok) {
+      if (ch4_acked) tof8_dropouts++;
+      bumpBackoff();
+      return false;
+    }
+
+    tof8_ready = true;
+    tof8_read_fails = 0;
+    l5_retry_backoff_ms = 2500u;
+    tof8_last_frame_ms = millis();
+    last_l5_retry_ms = tof8_last_frame_ms;
+    return true;
+  }
+
+  void update(TwoWire &wire, uint32_t now, float tof_pitch_deg, mutex_t *i2c_lock, bool allow_l5_reinit = true) {
+    if (mux_) mux_->invalidate();
+    // 1. Poll & recover 4x VL53L0X perimeter channels
+    bool any_l0x_offline = false;
+    for (int i = 0; i < 4; ++i) {
+      if (side[i].ready && (now - side[i].last_read_ms > 2500u)) {
+        side[i].ready = false;
+        side[i].mm = 0;
+        side[i].count = 0;
+        side[i].idx = 0;
+      }
+      if (!side[i].ready) any_l0x_offline = true;
+    }
+    if (any_l0x_offline && (now - last_l0x_retry_ms >= 5000u)) {
+      initSideSensors(wire, i2c_lock, true);
+    }
+
+    for (int i = 0; i < 4; ++i) {
+      if (!side[i].ready) continue;
+      bool complete = false;
+      uint16_t raw = 0;
+      uint8_t st = 0;
+      {
+        ScopedMuxLock lk(i2c_lock, mux_, wire, (int8_t)side[i].mux_ch);
+        if (lk.ok) {
+          complete = side[i].sensor.isRangeComplete();
+          if (complete) {
+            raw = side[i].sensor.readRangeResult();
+            st = side[i].sensor.readRangeStatus();
+          }
+        }
+      }
+      if (complete) {
+        if (st != 4 && raw >= 25 && raw <= 1900) {
+          side[i].misses = 0;
+          side[i].last_read_ms = now;
+          bool is_spike = false;
+          if (side[i].mm > 0 && abs((int)raw - (int)side[i].mm) > 250) {
+            if (++side[i].spike_count < 2) {
+              is_spike = true;
+            } else {
+              for (int k = 0; k < 5; ++k) side[i].buf[k] = raw;
+              side[i].count = 5;
+              side[i].idx = 0;
+              side[i].spike_count = 0;
+              side[i].mm = raw;
+            }
+          } else {
+            side[i].spike_count = 0;
+          }
+          if (!is_spike) {
+            side[i].buf[side[i].idx] = raw;
+            side[i].idx = (side[i].idx + 1) % 5;
+            if (side[i].count < 5) side[i].count++;
+            side[i].mm = computeMedian(side[i].buf, side[i].count);
+          }
+          side[i].sample_seq++;
+        } else {
+          if (++side[i].misses >= 4) {
+            side[i].mm = 0;
+            side[i].count = 0;
+            side[i].idx = 0;
+          }
+        }
       }
     }
 
-    // 2. Self-Healing background re-init every 5s if any sensor is offline
-    if (any_offline && (now - last_retry_ms > 5000)) {
-      initSensors(wire, i2c_lock);
+    // 2. Poll & recover CH4 VL53L5CX 8x8 Matrix
+    if (!tof8_ready) {
+      if (allow_l5_reinit && (now - last_l5_retry_ms >= l5_retry_backoff_ms)) {
+        initMatrix8x8(wire, i2c_lock);
+      }
       return;
     }
 
-    // 3. Read & filter all ready ToF sensors
-    for (int i = 0; i < 5; i++) {
-      if (!channels[i].ready) continue;
-
-      bool complete = false;
-      uint16_t raw = 0;
-      uint8_t status = 0;
-
-      if (i2c_lock) mutex_enter_blocking(i2c_lock);
-      complete = channels[i].sensor.isRangeComplete();
-      if (complete) {
-        raw = channels[i].sensor.readRangeResult();
-        status = channels[i].sensor.readRangeStatus();
-      }
-      if (i2c_lock) mutex_exit(i2c_lock);
-
-      if (complete) {
-        // Status 4 is Phase Fail / Out of Bounds
-        if (status != 4 && raw >= 30 && raw <= 1800) {
-          channels[i].misses = 0;
-          channels[i].last_read_ms = now;
-
-          // Spike filter (> 250 mm difference from previous valid reading)
-          bool is_spike = false;
-          if (channels[i].mm > 0 && abs((int)raw - (int)channels[i].mm) > 250) {
-            if (++channels[i].spike_count < 2) {
-              is_spike = true;
-            } else {
-              for (int k = 0; k < 5; k++) channels[i].buf[k] = raw;
-              channels[i].count = 5;
-              channels[i].idx = 0;
-              channels[i].spike_count = 0;
-              channels[i].mm = raw;
-            }
-          } else {
-            channels[i].spike_count = 0;
-          }
-
-          if (!is_spike) {
-            channels[i].buf[channels[i].idx] = raw;
-            channels[i].idx = (channels[i].idx + 1) % 5;
-            if (channels[i].count < 5) channels[i].count++;
-            channels[i].mm = computeMedian(channels[i].buf, channels[i].count);
-          }
-        } else {
-          if (++channels[i].misses >= 4) {
-            channels[i].mm = 0;
-            channels[i].count = 0;
-            channels[i].idx = 0;
-          }
+    if (imager.isDataReady()) {
+      if (imager.getRangingData(&results)) {
+        tof8_read_fails = 0;
+        tof8_last_frame_ms = now;
+        tof8_frame_count++;
+        for (int i = 0; i < 64; ++i) {
+          const uint8_t st = results.target_status[i];
+          const int16_t dist = results.distance_mm[i];
+          const bool valid_st = (st == 5u || st == 9u);
+          tof8_mm[i] = (!valid_st || dist < 15 || dist >= (int16_t)TofProjectionMecanum::TOF_INVALID_MM)
+                           ? TofProjectionMecanum::TOF_INVALID_MM
+                           : (uint16_t)dist;
         }
-      }
-    }
-
-    // 4. Alternating ultrasonic ping every 50ms (Left then Right)
-    if (now - last_us_ms >= 50) {
-      last_us_ms = now;
-      uint8_t trig = (active_us == 0) ? PIN_US_L_TRIG : PIN_US_R_TRIG;
-      uint8_t echo = (active_us == 0) ? PIN_US_L_ECHO : PIN_US_R_ECHO;
-
-      digitalWrite(trig, HIGH);
-      delayMicroseconds(10);
-      digitalWrite(trig, LOW);
-
-      unsigned long dur = pulseIn(echo, HIGH, 12000); // 12ms max (~2m)
-      if (dur > 200 && dur < 11800) {
-        uint16_t dist = (uint16_t)((dur * 10) / 58);
-        if (dist >= 30 && dist <= 2000) {
-          us_mm[active_us] = dist;
-        } else {
-          us_mm[active_us] = 0;
-        }
+        TofProjectionMecanum::computeClearances(
+            tof8_mm, true, tof_pitch_deg,
+            col_min_mm, min_front_mm,
+            front_left_zone_mm, front_right_zone_mm,
+            left_clear_mm, right_clear_mm);
       } else {
-        us_mm[active_us] = 0;
+        if (++tof8_read_fails >= 6) {
+          tof8_read_fails = 0;
+          tof8_dropouts++;
+          tof8_ready = false;
+          last_l5_retry_ms = now;
+        }
       }
-      active_us = (active_us + 1) % 2;
+    } else if (now - tof8_last_frame_ms >= 1500u) {
+      tof8_dropouts++;
+      tof8_ready = false;
+      last_l5_retry_ms = now;
     }
-
-    // Update backwards-compatibility properties
-    front_ready = channels[0].ready;
-    rear_ready = channels[2].ready;
-
-    // front_mm: closest of FL and FR (or either non-zero)
-    uint16_t fl = channels[0].mm;
-    uint16_t fr = channels[1].mm;
-    if (fl > 0 && fr > 0) front_mm = (fl < fr) ? fl : fr;
-    else front_mm = (fl > 0) ? fl : fr;
-
-    // rear_mm: closest of RL and RR
-    uint16_t rl = channels[2].mm;
-    uint16_t rr = channels[3].mm;
-    if (rl > 0 && rr > 0) rear_mm = (rl < rr) ? rl : rr;
-    else rear_mm = (rl > 0) ? rl : rr;
   }
 
-  uint16_t getTofMm(uint8_t idx) const {
-    return (idx < 5) ? channels[idx].mm : 0;
-  }
-
-  uint16_t getUsMm(uint8_t idx) const {
-    return (idx < 2) ? us_mm[idx] : 0;
-  }
+  // Exact telemetry / perimeter accessors
+  uint16_t sideLeftMm()  const { return side[0].mm; } // CH0 (+90 deg) -> usMm[0]
+  uint16_t sideRightMm() const { return side[1].mm; } // CH1 (-90 deg) -> usMm[1]
+  uint16_t rearLeftMm()  const { return side[2].mm; } // CH2 (+135 deg)-> tofMm[2]
+  uint16_t rearRightMm() const { return side[3].mm; } // CH3 (-135 deg)-> tofMm[3]
 
 private:
-  uint16_t computeMedian(const uint16_t *buf, uint8_t n) {
+  TcaMux *mux_ = nullptr;
+
+  static uint16_t computeMedian(const uint16_t *buf, uint8_t n) {
     if (n == 0) return 0;
     if (n == 1) return buf[0];
     uint16_t s[5];
-    for (uint8_t i = 0; i < n; i++) s[i] = buf[i];
-    for (uint8_t i = 0; i < n - 1; i++) {
-      for (uint8_t j = i + 1; j < n; j++) {
-        if (s[i] > s[j]) {
-          uint16_t tmp = s[i];
-          s[i] = s[j];
-          s[j] = tmp;
-        }
+    for (uint8_t i = 0; i < n; ++i) s[i] = buf[i];
+    for (uint8_t i = 0; i < n - 1; ++i) {
+      for (uint8_t j = i + 1; j < n; ++j) {
+        if (s[i] > s[j]) { uint16_t t = s[i]; s[i] = s[j]; s[j] = t; }
       }
     }
     return s[n / 2];

@@ -1248,6 +1248,12 @@ body[data-fleet-view="split"] .fleet-main-layout {
   border: 1px solid #ef4444;
 }
 
+#panel-mecanum .badge.warn {
+  background: rgba(245, 158, 11, 0.2);
+  color: #fbbf24;
+  border: 1px solid #f59e0b;
+}
+
 #panel-mecanum .dashboard-grid {
   padding: 12px;
   display: grid;

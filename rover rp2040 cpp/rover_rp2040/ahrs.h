@@ -4,6 +4,8 @@
 #include <math.h>
 #include "pins.h"
 #include "rover_link.h"
+#include "i2c_mux.h"
+#include "tof_odom.h"
 
 // ==============================================================================
 // 1. Multi-Chip Auto-Probing Magnetometer Driver
@@ -192,6 +194,11 @@ public:
   }
 
   void update(const float g[3], const float a[3], const float *mraw, float dt) {
+    if (!isfinite(dt) || dt <= 0.0f || dt > 0.25f) return;
+    for (int i = 0; i < 3; i++) {
+      if (!isfinite(g[i]) || !isfinite(a[i])) return;
+    }
+    if (mraw && (!isfinite(mraw[0]) || !isfinite(mraw[1]) || !isfinite(mraw[2]))) mraw = nullptr;
     for (int i = 0; i < 3; i++) gyroRaw[i] = g[i];
     detectStationary(g, a, dt);
 
@@ -302,7 +309,12 @@ private:
   }
 
   void normalise() {
-    float n = 1.0f / sqrtf(q0*q0 + q1*q1 + q2*q2 + q3*q3);
+    float n2 = q0*q0 + q1*q1 + q2*q2 + q3*q3;
+    if (!isfinite(n2) || n2 < 1e-12f) {
+      q0 = 1.0f; q1 = 0.0f; q2 = 0.0f; q3 = 0.0f;
+      return;
+    }
+    float n = 1.0f / sqrtf(n2);
     q0 *= n; q1 *= n; q2 *= n; q3 *= n;
   }
 
@@ -355,6 +367,7 @@ private:
 class RoverAHRS {
 public:
   uint8_t mpuAddr = 0x68;
+  uint8_t magMuxCh = MUX_CH_MAG;
   bool imuReady = false;
   bool magReady = false;
   RoverCompass compass;
@@ -364,6 +377,7 @@ public:
   float lastGyro[3] = {0, 0, 0};
   float lastMag[3] = {0, 0, 0};
   float roll = 0, pitch = 0, heading = 0;
+  float levelRollTrim = 0.0f, levelPitchTrim = 0.0f;
 
   // Impact detection state
   float emaAc[3] = {0.0f, 0.0f, 1.0f};
@@ -376,7 +390,16 @@ public:
   uint32_t impactUntil = 0;
   uint32_t motionStartTime = 0;
 
-  // IMU-gated dead reckoning
+  // Gravity-compensated linear acceleration (m/s^2) & angular velocity (rad/s)
+  float linAccX = 0.0f;
+  float linAccY = 0.0f;
+  float linAccX_dc = 0.0f;
+  float linAccY_dc = 0.0f;
+  bool linDcInit = false;
+  float gzRadps = 0.0f;
+
+  // Encoderless RF2O ToF Range-Flow + ESKF Odometry
+  TofRangeFlowOdom tofOdom;
   float odomX = 0.0f; // cm
   float odomY = 0.0f; // cm
 
@@ -385,12 +408,60 @@ public:
     heading = 0.0f;
     odomX = 0.0f;
     odomY = 0.0f;
+    tofOdom.resetPose();
   }
 
-  bool begin(TwoWire &wire) {
+  void calibrateLevel() {
+    levelRollTrim += roll;
+    levelPitchTrim += pitch;
+    roll = 0.0f;
+    pitch = 0.0f;
+    fusion.levelCal = true;
+  }
+
+  void resetMagCal() {
+    for (int i = 0; i < 3; i++) {
+      fusion.magMin[i] = 1e9f;
+      fusion.magMax[i] = -1e9f;
+    }
+    fusion.magCal = false;
+    fusion.magCoverage = 0.0f;
+  }
+
+  bool recalibrateGyro(TwoWire &wire, TcaMux *mux = nullptr, mutex_t *mtx = nullptr) {
+    if (!imuReady) return false;
+    float sumG[3] = {0, 0, 0};
+    float testG[3], testA[3];
+    int samples = 0;
+    {
+      ScopedMuxLock lk(mtx, mux, wire, MUX_CH_MPU6050);
+      if (!lk.ok) return false;
+      for (int k = 0; k < 40; k++) {
+        if (readRawMPU(wire, testG, testA)) {
+          sumG[0] += testG[0];
+          sumG[1] += testG[1];
+          sumG[2] += testG[2];
+          samples++;
+        }
+        delay(2);
+      }
+    }
+    if (samples > 0) {
+      fusion.gyroBias[0] = sumG[0] / samples;
+      fusion.gyroBias[1] = sumG[1] / samples;
+      fusion.gyroBias[2] = sumG[2] / samples;
+      fusion.gyroCal = true;
+      return true;
+    }
+    return false;
+  }
+
+  bool begin(TwoWire &wire, TcaMux *mux = nullptr, mutex_t *mtx = nullptr) {
     uint8_t addrs[2] = {0x68, 0x69};
     for (int i = 0; i < 2; i++) {
       uint8_t addr = addrs[i];
+      ScopedMuxLock lk(mtx, mux, wire, MUX_CH_MPU6050);
+      if (!lk.ok) break;
       wire.beginTransmission(addr);
       if (wire.endTransmission() != 0) continue;
 
@@ -404,23 +475,18 @@ public:
         // Wake up MPU6050 (0x6B = 0x01)
         wire.beginTransmission(addr); wire.write(0x6B); wire.write(0x01); wire.endTransmission();
         delay(20);
-        // Sample rate divider = 0
         wire.beginTransmission(addr); wire.write(0x19); wire.write(0x00); wire.endTransmission();
-        // DLPF = 42Hz
         wire.beginTransmission(addr); wire.write(0x1A); wire.write(0x03); wire.endTransmission();
-        // Gyro +/- 500 deg/s
         wire.beginTransmission(addr); wire.write(0x1B); wire.write(0x08); wire.endTransmission();
-        // Accel +/- 4g
         wire.beginTransmission(addr); wire.write(0x1C); wire.write(0x08); wire.endTransmission();
 
-        // Enable I2C Bypass mode to expose compass on shared bus
+        // Bypass left enabled in case a secondary sensor shares CH5; CH6 is also probed independently
         wire.beginTransmission(addr); wire.write(0x6A); wire.write(0x00); wire.endTransmission();
         wire.beginTransmission(addr); wire.write(0x37); wire.write(0x02); wire.endTransmission();
         delay(10);
 
         imuReady = true;
 
-        // Gyro initial bias sampling
         float sumG[3] = {0, 0, 0};
         float testG[3], testA[3];
         int samples = 0;
@@ -442,7 +508,21 @@ public:
       }
     }
 
-    magReady = compass.begin(wire);
+    magReady = false;
+    {
+      ScopedMuxLock lk(mtx, mux, wire, MUX_CH_MAG);
+      if (lk.ok && compass.begin(wire)) {
+        magMuxCh = MUX_CH_MAG;
+        magReady = true;
+      }
+    }
+    if (!magReady && MUX_CH_MAG_ALT != MUX_CH_MAG) {
+      ScopedMuxLock lk(mtx, mux, wire, MUX_CH_MAG_ALT);
+      if (lk.ok && compass.begin(wire)) {
+        magMuxCh = MUX_CH_MAG_ALT;
+        magReady = true;
+      }
+    }
     return imuReady;
   }
 
@@ -476,12 +556,27 @@ public:
   }
 
   // 100 Hz update step (called with dt = 0.01s)
-  void step(TwoWire &wire, float dt, uint32_t now, bool motion_active, float fwd_speed, float strafe_speed) {
-    if (!imuReady) return;
+  void step(TwoWire &wire, float dt, uint32_t now, bool motion_active,
+            float fwd_speed, float strafe_speed,
+            TcaMux *mux = nullptr, mutex_t *mtx = nullptr,
+            const TofOdomSnapshot *tofSnap = nullptr) {
+    if (!imuReady || !isfinite(dt) || dt <= 0.0f || dt > 0.25f) return;
 
     float gy[3] = {0, 0, 0};
     float ac[3] = {0, 0, 1};
-    if (readRawMPU(wire, gy, ac)) {
+    bool mpu_ok = false;
+    int16_t pre_rx = 0, pre_ry = 0, pre_rz = 0;
+    bool pre_mag_ok = false;
+    {
+      ScopedMuxLock lk(mtx, mux, wire, MUX_CH_MPU6050);
+      if (lk.ok) {
+        mpu_ok = readRawMPU(wire, gy, ac);
+        if (mpu_ok && magReady && magMuxCh == MUX_CH_MPU6050) {
+          pre_mag_ok = compass.readRaw(wire, pre_rx, pre_ry, pre_rz);
+        }
+      }
+    }
+    if (mpu_ok) {
       lastAcc[0] = ac[0]; lastAcc[1] = ac[1]; lastAcc[2] = ac[2];
       lastGyro[0] = gy[0]; lastGyro[1] = gy[1]; lastGyro[2] = gy[2];
 
@@ -538,12 +633,20 @@ public:
         impactDir = IMPACT_NONE;
       }
 
-      // Compass read
+      // Compass read (shared CH5 or fallback CH6)
       float mg[3] = {0, 0, 0};
       bool haveMag = false;
       if (magReady) {
-        int16_t rx, ry, rz;
-        if (compass.readRaw(wire, rx, ry, rz)) {
+        int16_t rx = 0, ry = 0, rz = 0;
+        bool rd_ok = false;
+        if (magMuxCh == MUX_CH_MPU6050) {
+          rx = pre_rx; ry = pre_ry; rz = pre_rz;
+          rd_ok = pre_mag_ok;
+        } else {
+          ScopedMuxLock lk(mtx, mux, wire, (int8_t)magMuxCh);
+          rd_ok = lk.ok && compass.readRaw(wire, rx, ry, rz);
+        }
+        if (rd_ok) {
           mg[0] = (float)rx; mg[1] = (float)ry; mg[2] = (float)rz;
           lastMag[0] = mg[0]; lastMag[1] = mg[1]; lastMag[2] = mg[2];
           haveMag = true;
@@ -552,23 +655,33 @@ public:
 
       fusion.update(gy, ac, haveMag ? mg : nullptr, dt);
       fusion.euler(roll, pitch, heading);
+      roll -= levelRollTrim;
+      pitch -= levelPitchTrim;
+      gzRadps = fusion.gz;
 
-      // --- IMU-Gated Dead Reckoning ---
-      // Gated on physical motion / accelerometer jerk and gyro rate:
-      // If rover is stationary or stuck in static friction, do not integrate phantom motion.
-      bool isPhysicallyMoving = (!fusion.stationary) && (dynJerk > 0.045f || fabsf(fusion.gz) > 0.06f);
-
-      float vx = 0.0f, vy = 0.0f;
-      float effort = fmaxf(fabsf(fwd_speed), fabsf(strafe_speed));
-      if (isPhysicallyMoving && effort >= 12.0f) {
-        float scale = (effort - 12.0f) / effort;
-        vx = fwd_speed * 8.5f * scale;    // mm/s forward along heading
-        vy = strafe_speed * 8.5f * scale; // mm/s lateral strafe
+      // Gravity-compensated linear acceleration (m/s^2) matching 2WD CasterStuckMonitor
+      const float qw = fusion.q0, qx = fusion.q1, qy = fusion.q2, qz = fusion.q3;
+      const float gravX = 9.80665f * 2.0f * (qx * qz - qw * qy);
+      const float gravY = 9.80665f * 2.0f * (qw * qx + qy * qz);
+      const float rawLx = ac[0] * 9.80665f - gravX;
+      const float rawLy = ac[1] * 9.80665f - gravY;
+      if (!linDcInit) {
+        linAccX_dc = rawLx;
+        linAccY_dc = rawLy;
+        linDcInit = true;
+      } else {
+        linAccX_dc = 0.96f * linAccX_dc + 0.04f * rawLx;
+        linAccY_dc = 0.96f * linAccY_dc + 0.04f * rawLy;
       }
+      linAccX = rawLx - linAccX_dc;
+      linAccY = rawLy - linAccY_dc;
 
-      float th = heading * DEG_TO_RAD;
-      odomX += (vx * cosf(th) - vy * sinf(th)) * dt / 10.0f; // cm
-      odomY += (vx * sinf(th) + vy * cosf(th)) * dt / 10.0f; // cm
+      // --- Encoderless 12-Ray RF2O ToF Range-Flow + ESKF + ZUPT ---
+      tofOdom.step(dt, now, fusion.stationary, motion_active,
+                   fwd_speed, strafe_speed, gzRadps,
+                   linAccX, linAccY, heading, tofSnap);
+      odomX = tofOdom.odomXm * 100.0f;
+      odomY = tofOdom.odomYm * 100.0f;
     }
   }
 };

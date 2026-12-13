@@ -10,9 +10,10 @@ using namespace UiGfx;
 static const char *MODE_NAMES_REMOTE[MODE_COUNT] = {
   "NORMAL", "CRAWL", "CRUISE", "SPORT", "FIELD", "HEAD-LCK", "DRIFT", "ORBIT", "TANK", "AUTO"
 };
-static const char *AUTO_STATE_WORDS[12] = {
-  "CRUISE", "THINKING", "PLANNING", "AVOID", "AVOID", "CREEP",
-  "STUCK", "REVERSE", "ESCAPE", "PIVOT", "WALL", "REFLEX"
+static const char *AUTO_STATE_WORDS[AUTO_STATE_COUNT] = {
+  "CRUISE", "THINKING", "PLANNING", "VEER L", "VEER R", "CREEP",
+  "STUCK", "REVERSE", "ESCAPE", "PIVOT", "WALL", "REFLEX",
+  "H-STRAFE", "H-DIAG", "H-ORBIT", "H-SHIMMY"
 };
 static const char *AIR_AXIS_NAMES[6] = {"Std P/R", "Swap R/P", "Inv Pit", "Inv Rol", "Inv Both", "Swap Inv"};
 static const char *DEV_NAMES[DEV_COUNT] = {"MECANUM", "ARM 6-DOF", "2WD ROVER"};
@@ -128,9 +129,11 @@ void DisplayUI::drawHeader(const RemoteTelemetry &tm, const char *title, int pag
   }
 
   bool isLinked = (tm.devMode == DEV_ARM) ? tm.armLinked : (tm.devMode == DEV_ROVER2WD ? tm.r2wdLinked : tm.linked);
-  uint16_t lc = isLinked ? th.ok : ((tm.devMode == DEV_ROVER) ? th.danger : th.warn);
-  drawSignalIcon(fb, 140, 4, isLinked, lc, th);
-  drawTextAA(fb, FONT_MICRO, 151, 4, isLinked ? "OK" : (tm.devMode == DEV_ROVER ? "OFF" : "SCN"), lc, ALIGN_LEFT);
+  bool isC3Only = (tm.devMode == DEV_ROVER) && !tm.linked && tm.c3Linked;
+  uint16_t lc = isLinked ? th.ok : (isC3Only ? th.warn : ((tm.devMode == DEV_ROVER) ? th.danger : th.warn));
+  const char *lTxt = isLinked ? "OK" : (isC3Only ? "C3!" : (tm.devMode == DEV_ROVER ? "OFF" : "SCN"));
+  drawSignalIcon(fb, 140, 4, isLinked || isC3Only, lc, th);
+  drawTextAA(fb, FONT_MICRO, 151, 4, lTxt, lc, ALIGN_LEFT);
 
   uint16_t batCol = (tm.vbatPct < 20) ? th.danger : ((tm.vbatPct < 45) ? th.warn : th.ok);
   drawBatteryIcon(fb, 178, 4, tm.vbatPct, batCol, th);
@@ -226,7 +229,7 @@ void DisplayUI::drawAttitude(const RemoteTelemetry &tm) {
 
   // Subtle status footer
   if (tm.roverMode == MODE_AUTO || tm.semiAuto) {
-    const char *stWord = (tm.autoState < 12) ? AUTO_STATE_WORDS[tm.autoState] : "AUTO";
+    const char *stWord = (tm.autoState < AUTO_STATE_COUNT) ? AUTO_STATE_WORDS[tm.autoState] : "AUTO";
     drawPrintfAA(fb, FONT_MICRO, 120, 144, th.ok, ALIGN_CENTER, "AUTONOMOUS: %s  |  KNOB:ORBIT", stWord);
   } else if (fabsf(tm.inspectYaw) > 0.5f) {
     drawPrintfAA(fb, FONT_MICRO, 120, 144, th.accent, ALIGN_CENTER, "INSPECT %03.0f\x7F  |  CLICK KNOB TO ZERO", tm.inspectYaw);
@@ -252,48 +255,61 @@ void DisplayUI::drawMap(const RemoteTelemetry &tm) {
   drawHLine(fb, vx + 4, (int)cy, vw - 8, th.gridDim, 160);
   drawVLine(fb, (int)cx, vy + 4, vh - 8, th.gridDim, 160);
 
-  float dTrailSq = (tm.posCm[0] - lastTrailCmX) * (tm.posCm[0] - lastTrailCmX) +
-                   (tm.posCm[1] - lastTrailCmY) * (tm.posCm[1] - lastTrailCmY);
-  if (dTrailSq >= 16.0f || pathTrailN == 0) {
-    lastTrailCmX = tm.posCm[0]; lastTrailCmY = tm.posCm[1];
-    pathTrail[pathTrailHead] = {tm.posCm[0], tm.posCm[1]};
-    pathTrailHead = (pathTrailHead + 1) % 48;
-    if (pathTrailN < 48) pathTrailN++;
+  if (tm.linked && tm.hasTelem) {
+    float dTrailSq = (tm.posCm[0] - lastTrailCmX) * (tm.posCm[0] - lastTrailCmX) +
+                     (tm.posCm[1] - lastTrailCmY) * (tm.posCm[1] - lastTrailCmY);
+    if (dTrailSq >= 16.0f || pathTrailN == 0) {
+      lastTrailCmX = tm.posCm[0]; lastTrailCmY = tm.posCm[1];
+      pathTrail[pathTrailHead] = {tm.posCm[0], tm.posCm[1]};
+      pathTrailHead = (pathTrailHead + 1) % 48;
+      if (pathTrailN < 48) pathTrailN++;
+    }
   }
 
   float yaw = tm.imuYawDeg * DEG_TO_RAD;
   if (tm.hasTelem && (tm.calFlags & CAL_MAG_OK)) yaw = (float)tm.roverHeading * DEG_TO_RAD;
 
-  struct RayHit { uint16_t mm; float relAng; uint8_t type; float sx; float sy; } rays[3] = {
-    {tm.ultraMm, 0.0f, 0, 11.0f, 0.0f},
-    {tm.tofMm[0], 0.5760f, 1, 8.39f, 5.45f},
-    {tm.tofMm[1], -0.5760f, 2, 8.39f, -5.45f}
+  const bool live = tm.linked && tm.hasTelem;
+  const uint16_t fwdMm = live ? ((tm.mecTofMm[4] >= 15 && tm.mecTofMm[4] < 4000) ? tm.mecTofMm[4] : tm.tofMm[0]) : 0;
+  const uint16_t sideLMm = live ? ((tm.mecUsMm[0] >= 15 && tm.mecUsMm[0] < 4000) ? tm.mecUsMm[0] : tm.ultraMm) : 0;
+  const uint16_t sideRMm = live ? ((tm.mecUsMm[1] >= 15 && tm.mecUsMm[1] < 4000) ? tm.mecUsMm[1] : tm.tofMm[1]) : 0;
+  const uint16_t rlMm = (live && tm.mecTofMm[2] >= 15 && tm.mecTofMm[2] < 4000) ? tm.mecTofMm[2] : 0;
+  const uint16_t rrMm = (live && tm.mecTofMm[3] >= 15 && tm.mecTofMm[3] < 4000) ? tm.mecTofMm[3] : 0;
+
+  struct RayHit { uint16_t mm; float relAng; uint8_t type; float sx; float sy; } rays[5] = {
+    {fwdMm,   0.0f,     0,  0.0f,  0.0f},
+    {sideLMm, 1.5708f,  1,  0.0f,  5.15f},
+    {sideRMm, -1.5708f, 2,  0.0f, -5.15f},
+    {rlMm,    2.3562f,  1, -8.0f,  6.96f},
+    {rrMm,   -2.3562f,  2, -8.0f, -6.96f}
   };
 
-  for (int i = 0; i < 3; i++) {
-    if (rays[i].mm >= 25 && rays[i].mm <= 1500) {
-      float distCm = rays[i].mm / 10.0f;
-      float hitAng = yaw + rays[i].relAng;
-      float ox = rays[i].sx * cosf(yaw) - rays[i].sy * sinf(yaw);
-      float oy = rays[i].sx * sinf(yaw) + rays[i].sy * cosf(yaw);
-      float wx = tm.posCm[0] + ox + distCm * cosf(hitAng);
-      float wy = tm.posCm[1] + oy + distCm * sinf(hitAng);
-      bool found = false;
-      for (int d = 0; d < (int)sensorDotCount; d++) {
-        float dx = sensorDots[d].x - wx, dy = sensorDots[d].y - wy;
-        if (dx * dx + dy * dy < 36.0f) {
-          sensorDots[d].x = wx; sensorDots[d].y = wy; sensorDots[d].age = 0;
-          found = true; break;
+  if (live) {
+    for (int i = 0; i < 5; i++) {
+      if (rays[i].mm >= 25 && rays[i].mm <= 1500) {
+        float distCm = rays[i].mm / 10.0f;
+        float hitAng = yaw + rays[i].relAng;
+        float ox = rays[i].sx * cosf(yaw) - rays[i].sy * sinf(yaw);
+        float oy = rays[i].sx * sinf(yaw) + rays[i].sy * cosf(yaw);
+        float wx = tm.posCm[0] + ox + distCm * cosf(hitAng);
+        float wy = tm.posCm[1] + oy + distCm * sinf(hitAng);
+        bool found = false;
+        for (int d = 0; d < (int)sensorDotCount; d++) {
+          float dx = sensorDots[d].x - wx, dy = sensorDots[d].y - wy;
+          if (dx * dx + dy * dy < 36.0f) {
+            sensorDots[d].x = wx; sensorDots[d].y = wy; sensorDots[d].age = 0;
+            found = true; break;
+          }
+        }
+        if (!found) {
+          sensorDots[sensorDotHead] = {wx, wy, rays[i].type, 0};
+          sensorDotHead = (sensorDotHead + 1) % 48;
+          if (sensorDotCount < 48) sensorDotCount++;
         }
       }
-      if (!found) {
-        sensorDots[sensorDotHead] = {wx, wy, rays[i].type, 0};
-        sensorDotHead = (sensorDotHead + 1) % 48;
-        if (sensorDotCount < 48) sensorDotCount++;
-      }
     }
+    for (int i = 0; i < (int)sensorDotCount; i++) if (sensorDots[i].age < 250) sensorDots[i].age++;
   }
-  for (int i = 0; i < (int)sensorDotCount; i++) if (sensorDots[i].age < 250) sensorDots[i].age++;
 
   for (int i = 0; i < (int)pathTrailN - 1; i++) {
     int idx1 = (pathTrailHead - 1 - i + 48) % 48;
@@ -309,7 +325,7 @@ void DisplayUI::drawMap(const RemoteTelemetry &tm) {
   float fx = sinf(yaw), fy = -cosf(yaw);
   float lx = -fy, ly = fx;
   uint8_t obsCount = 0;
-  for (int i = 0; i < 3; i++) {
+  for (int i = 0; i < 5; i++) {
     if (!rays[i].mm || rays[i].mm > 1800) continue;
     float d = rays[i].mm / 10.0f / cmPerPx + 8.0f;
     float c = cosf(rays[i].relAng), s = sinf(rays[i].relAng);
@@ -334,8 +350,12 @@ void DisplayUI::drawMap(const RemoteTelemetry &tm) {
   drawTextAA(fb, FONT_MICRO, 166, 47, "POSE CM", th.textMuted, ALIGN_LEFT);
   drawPrintfAA(fb, FONT_UI, 166, 57, th.text, ALIGN_LEFT, "X %+.0f", tm.posCm[0]);
   drawPrintfAA(fb, FONT_UI, 166, 70, th.text, ALIGN_LEFT, "Y %+.0f", tm.posCm[1]);
-  drawTextAA(fb, FONT_MICRO, 166, 89, "US / HITS", th.textMuted, ALIGN_LEFT);
-  drawPrintfAA(fb, FONT_UI, 166, 99, thermalRange565(tm.ultraMm ? tm.ultraMm : 2000, th), ALIGN_LEFT, "%4dmm", tm.ultraMm);
+  drawTextAA(fb, FONT_MICRO, 166, 89, "8X8 FWD", th.textMuted, ALIGN_LEFT);
+  if (live && fwdMm > 0) {
+    drawPrintfAA(fb, FONT_UI, 166, 99, thermalRange565(fwdMm, th), ALIGN_LEFT, "%4dmm", fwdMm);
+  } else {
+    drawTextAA(fb, FONT_UI, 166, 99, "  ---", th.textMuted, ALIGN_LEFT);
+  }
   drawPrintfAA(fb, FONT_MICRO, 166, 117, th.accent, ALIGN_LEFT, "OBS:%u  TR:%u", obsCount, pathTrailN);
 
   drawTextAA(fb, FONT_MICRO, 120, 144, "20/40/60CM RINGS  |  SW:SENSORS", th.textMuted, ALIGN_CENTER);
@@ -347,40 +367,78 @@ void DisplayUI::drawSensors(const RemoteTelemetry &tm) {
   drawHeader(tm, "SENSORS", 2, 4);
   if (!fb) return;
 
-  drawCard(fb, 4, 20, 232, 48, 5, th, false);
-  const char *names[3] = {"ULTRA", "TOF L", "TOF R"};
-  uint16_t vals[3] = {tm.ultraMm, tm.tofMm[0], tm.tofMm[1]};
-  for (int i = 0; i < 3; i++) {
-    int y = 24 + i * 14;
-    drawTextAA(fb, FONT_MICRO, 10, y + 1, names[i], th.textMuted, ALIGN_LEFT);
-    uint16_t col = vals[i] ? thermalRange565(vals[i], th) : th.textMuted;
-    float frac = vals[i] ? constrain((float)vals[i] / 2000.0f, 0.0f, 1.0f) : 0.0f;
-    drawCapsuleBar(fb, 48, y + 2, 134, 6, frac, th.gridDim, col);
-    if (vals[i]) drawPrintfAA(fb, FONT_UI, 230, y - 1, th.text, ALIGN_RIGHT, "%4dmm", vals[i]);
-    else drawTextAA(fb, FONT_UI, 230, y - 1, "---", th.textMuted, ALIGN_RIGHT);
+  const bool live = tm.linked && tm.hasTelem;
+  drawCard(fb, 4, 20, 142, 50, 5, th, false);
+  const char *names[5] = {"8X8", "FL", "FR", "RL", "RR"};
+  uint16_t rawVals[5] = {
+    (tm.mecTofMm[4] >= 15 && tm.mecTofMm[4] < 4000) ? tm.mecTofMm[4] : tm.tofMm[0],
+    (tm.mecTofMm[0] >= 15 && tm.mecTofMm[0] < 4000) ? tm.mecTofMm[0] : tm.tofMm[0],
+    (tm.mecTofMm[1] >= 15 && tm.mecTofMm[1] < 4000) ? tm.mecTofMm[1] : tm.tofMm[1],
+    tm.mecTofMm[2],
+    tm.mecTofMm[3]
+  };
+  for (int i = 0; i < 5; i++) {
+    int y = 22 + i * 9;
+    uint16_t v = (live && rawVals[i] >= 15 && rawVals[i] < 4000) ? rawVals[i] : 0;
+    drawTextAA(fb, FONT_MICRO, 8, y, names[i], th.textMuted, ALIGN_LEFT);
+    uint16_t col = v ? thermalRange565(v, th) : th.textMuted;
+    float frac = v ? constrain((float)v / 2000.0f, 0.04f, 1.0f) : 0.0f;
+    drawCapsuleBar(fb, 32, y + 2, 72, 4, frac, th.gridDim, col);
+    if (v) drawPrintfAA(fb, FONT_MICRO, 141, y, th.text, ALIGN_RIGHT, "%3dcm", (int)(v / 10));
+    else drawTextAA(fb, FONT_MICRO, 141, y, "---", th.textMuted, ALIGN_RIGHT);
+  }
+
+  // 8x8 ToF Column Minimums Bar Graph
+  drawCard(fb, 149, 20, 87, 50, 5, th, false);
+  const bool tof8Live = tm.linked && tm.mecTof8Ok;
+  const char *cTitle = !tm.linked ? "NO LINK" : (tm.mecTof8Ok ? "8x8 COLS" : "8x8 OFF");
+  uint16_t cTitleCol = !tm.linked ? th.danger : (tm.mecTof8Ok ? th.accent : th.warn);
+  drawTextAA(fb, FONT_MICRO, 192, 22, cTitle, cTitleCol, ALIGN_CENTER);
+  for (int c = 0; c < 8; c++) {
+    int bx = 154 + c * 10;
+    uint16_t mm = tof8Live ? tm.mecColMin[c] : 4000;
+    if (mm >= 15 && mm < 4000) {
+      int bh = constrain((int)(constrain((float)mm / 2000.0f, 0.10f, 1.0f) * 31.0f), 3, 31);
+      uint16_t bCol = thermalRange565(mm, th);
+      fillRoundRectAA(fb, bx, 66 - bh, 7, bh, 2, bCol, lerp565(bCol, th.bg, 45));
+    } else {
+      fillRoundRectAA(fb, bx, 63, 7, 3, 1, th.gridDim, th.gridDim);
+    }
   }
 
   // 4 Wheels mini strip
   const char *wn[4] = {"FL", "FR", "RL", "RR"};
   for (int i = 0; i < 4; i++) {
     int x = 4 + i * 59;
-    drawCard(fb, x, 71, 55, 25, 4, th, false);
-    drawTextAA(fb, FONT_MICRO, x + 5, 75, wn[i], th.textMuted, ALIGN_LEFT);
-    drawPrintfAA(fb, FONT_UI, x + 50, 81, th.accent, ALIGN_RIGHT, "%d", tm.wheelMmS[i]);
+    drawCard(fb, x, 73, 55, 24, 4, th, false);
+    drawTextAA(fb, FONT_MICRO, x + 5, 76, wn[i], th.textMuted, ALIGN_LEFT);
+    if (live) drawPrintfAA(fb, FONT_UI, x + 50, 82, th.accent, ALIGN_RIGHT, "%d", tm.wheelMmS[i]);
+    else drawTextAA(fb, FONT_UI, x + 50, 82, "--", th.textMuted, ALIGN_RIGHT);
   }
 
   // IMU & Calibration Footer Card
   drawCard(fb, 4, 99, 232, 42, 5, th, false);
-  drawPrintfAA(fb, FONT_MICRO, 10, 104, th.textSub, ALIGN_LEFT, "GYR %+.0f %+.0f %+.0f dps", tm.gyro[0], tm.gyro[1], tm.gyro[2]);
-  drawPrintfAA(fb, FONT_MICRO, 230, 104, th.accent2, ALIGN_RIGHT, "MAG %3d%%", tm.magCoverage);
+  if (live) {
+    drawPrintfAA(fb, FONT_MICRO, 10, 104, th.textSub, ALIGN_LEFT, "GYR %+.0f %+.0f %+.0f dps", tm.gyro[0], tm.gyro[1], tm.gyro[2]);
+    drawPrintfAA(fb, FONT_MICRO, 230, 104, th.accent2, ALIGN_RIGHT, "MAG %3d%%", tm.magCoverage);
+  } else {
+    drawTextAA(fb, FONT_MICRO, 10, 104, "GYR  --   --   --", th.textMuted, ALIGN_LEFT);
+    drawTextAA(fb, FONT_MICRO, 230, 104, "MAG  --%", th.textMuted, ALIGN_RIGHT);
+  }
   const char *cn[4] = {"GYRO", "MAG", "LEVEL", "STILL"};
   for (int i = 0; i < 4; i++) {
-    bool ok = (tm.calFlags & (1 << i)) != 0;
+    bool ok = live && ((tm.calFlags & (1 << i)) != 0);
     int x = 10 + i * 56;
     drawPill(fb, x, 118, 52, 17, ok ? lerp565(th.ok, th.bg, 190) : th.cardBot,
              ok ? th.ok : th.border, cn[i], FONT_MICRO, ok ? th.ok : th.textMuted);
   }
-  drawTextAA(fb, FONT_MICRO, 120, 144, "Mecanum Telemetry  |  SW:DRIVE", th.textMuted, ALIGN_CENTER);
+  if (!tm.linked && tm.c3Linked) {
+    drawTextAA(fb, FONT_MICRO, 120, 144, "C3 LINKED  |  RP2040 DOWN", th.warn, ALIGN_CENTER);
+  } else if (!tm.linked) {
+    drawTextAA(fb, FONT_MICRO, 120, 144, "NO ROVER LINK  |  SCANNING", th.danger, ALIGN_CENTER);
+  } else {
+    drawTextAA(fb, FONT_MICRO, 120, 144, "Mecanum Telemetry  |  SW:DRIVE", th.textMuted, ALIGN_CENTER);
+  }
 }
 
 void DisplayUI::drawDrive(const RemoteTelemetry &tm) {
@@ -425,7 +483,7 @@ void DisplayUI::drawDrive(const RemoteTelemetry &tm) {
   drawPrintfAA(fb, FONT_MICRO, 232, 47, th.textSub, ALIGN_RIGHT, "ROL %+5.1f\x7F", effR);
 
   float measuredFwd = (tm.wheelMmS[0] + tm.wheelMmS[1] + tm.wheelMmS[2] + tm.wheelMmS[3]) / 4.0f;
-  bool isStationary = !tm.hasTelem || ((tm.calFlags & CAL_STILL) != 0) || (fabsf(measuredFwd) < 2.0f && fabsf(tm.gyro[2]) < 2.0f);
+  bool isStationary = !tm.linked || !tm.hasTelem || ((tm.calFlags & CAL_STILL) != 0) || (fabsf(measuredFwd) < 2.0f && fabsf(tm.gyro[2]) < 2.0f);
   int dispY = (isStationary || !tm.hasTelem) ? 0 : constrain((int)(measuredFwd * 100.0f / 500.0f), -100, 100);
   int steerVal = (isStationary || !tm.hasTelem || fabsf(tm.gyro[2]) <= 2.0f) ? 0 : constrain((int)(tm.gyro[2] * 100.0f / 180.0f), -100, 100);
 
@@ -1350,19 +1408,35 @@ void DisplayUI::drawStrip(const RemoteTelemetry &tm) {
   } else {
     float v = 0;
     for (int i = 0; i < 4; i++) v += abs(tm.wheelMmS[i]) / 4.0f;
-    snprintf(buf[0], sizeof buf[0], "SPD %4.2f  BAT %.1fV", v / 1000.0f, tm.vbat);
+    if (!tm.linked) {
+      if (tm.c3Linked) {
+        snprintf(buf[0], sizeof buf[0], "C3 OK / RP2040 DOWN");
+        rowCols[0] = th.warn;
+        railCols[0] = th.warn;
+      } else {
+        snprintf(buf[0], sizeof buf[0], "NO C3 LINK  BAT %.1fV", tm.vbat);
+        rowCols[0] = th.danger;
+        railCols[0] = th.danger;
+      }
+    } else {
+      snprintf(buf[0], sizeof buf[0], "SPD %4.2f  BAT %.1fV", v / 1000.0f, tm.vbat);
+      rowCols[0] = (tm.vbatPct < 20) ? th.danger : th.text;
+      railCols[0] = th.ok;
+    }
     bool isAuto = (tm.roverMode == MODE_AUTO || tm.semiAuto);
-    const char *mWord = isAuto ? ((tm.autoState < 12) ? AUTO_STATE_WORDS[tm.autoState] : "AUTO") : MODE_NAMES_REMOTE[tm.roverMode % MODE_COUNT];
+    const char *mWord = isAuto ? ((tm.autoState < AUTO_STATE_COUNT) ? AUTO_STATE_WORDS[tm.autoState] : "AUTO") : MODE_NAMES_REMOTE[tm.roverMode % MODE_COUNT];
     snprintf(buf[1], sizeof buf[1], "HDG %3d\x7F  %-8s", tm.roverHeading, mWord);
     char usStr[8], tofStr[8];
-    if (tm.ultraMm > 0) snprintf(usStr, sizeof usStr, "%3dcm", tm.ultraMm / 10); else strcpy(usStr, "---");
-    uint16_t minTof = (tm.tofMm[0] > 0 && tm.tofMm[1] > 0) ? min(tm.tofMm[0], tm.tofMm[1]) : max(tm.tofMm[0], tm.tofMm[1]);
-    if (minTof > 0) snprintf(tofStr, sizeof tofStr, "%3dcm", minTof / 10); else strcpy(tofStr, "---");
-    snprintf(buf[2], sizeof buf[2], "TOF %s US %s", tofStr, usStr);
-    rowCols[0] = (tm.vbatPct < 20) ? th.danger : th.text;
+    uint16_t sideMin = (tm.mecUsMm[0] >= 15 && tm.mecUsMm[1] >= 15) ? min(tm.mecUsMm[0], tm.mecUsMm[1]) : max(tm.mecUsMm[0], tm.mecUsMm[1]);
+    uint16_t sideVal = tm.linked ? ((sideMin > 0) ? sideMin : tm.ultraMm) : 0;
+    if (sideVal > 0 && sideVal < 4000) snprintf(usStr, sizeof usStr, "%3dcm", sideVal / 10); else strcpy(usStr, "---");
+    uint16_t fwdVal = tm.linked ? ((tm.mecTofMm[4] >= 15 && tm.mecTofMm[4] < 4000) ? tm.mecTofMm[4]
+                      : ((tm.tofMm[0] > 0 && tm.tofMm[1] > 0) ? min(tm.tofMm[0], tm.tofMm[1]) : max(tm.tofMm[0], tm.tofMm[1]))) : 0;
+    if (fwdVal > 0 && fwdVal < 4000) snprintf(tofStr, sizeof tofStr, "%3dcm", fwdVal / 10); else strcpy(tofStr, "---");
+    snprintf(buf[2], sizeof buf[2], "8X8 %s LR %s", tofStr, usStr);
     rowCols[1] = isAuto ? th.ok : th.accent;
     rowCols[2] = th.textSub;
-    railCols[0] = th.ok; railCols[1] = rowCols[1]; railCols[2] = th.accent;
+    railCols[1] = rowCols[1]; railCols[2] = th.accent;
   }
 
   for (int i = 0; i < 3; i++) {

@@ -398,47 +398,130 @@ static uint8_t s3CacheGrid[sizeof(RoverToS3TofGrid)];
 static uint32_t s3CacheGridMs = 0;
 static uint8_t s3CacheAux[sizeof(RoverToS3AuxSensors)];
 static uint32_t s3CacheAuxMs = 0;
+static uint8_t mecCacheTelem[sizeof(TelemPkt)];
+static uint32_t mecCacheTelemMs = 0;
+static uint8_t mecCacheExt[sizeof(MecanumExtPkt)];
+static uint32_t mecCacheExtMs = 0;
+static uint8_t mecCacheAck[sizeof(RoverPkt)];
+static uint32_t mecCacheAckMs = 0;
 
 static portMUX_TYPE pcBridgeMux = portMUX_INITIALIZER_UNLOCKED;
 static PcBridgeCmdPkt pendingPcCmd;
 static bool hasPendingPcCmd = false;
 static PcBridgeTuningPkt pendingPcTune;
 static bool hasPendingPcTune = false;
+static constexpr uint8_t MEC_CMD_Q_CAP = 8;
+static RoverPkt mecCmdQ[MEC_CMD_Q_CAP];
+static volatile uint8_t mecCmdQHead = 0;
+static volatile uint8_t mecCmdQTail = 0;
 static volatile uint32_t g_lastUsbPcRxMs = 0;
 static int16_t pcCmdThrPm = 0;
 static int16_t pcCmdStrPm = 0;
 static unsigned long pcCmdUntilMs = 0;
+static int8_t pcMecX = 0;
+static int8_t pcMecY = 0;
+static int8_t pcMecZ = 0;
+static uint8_t pcMecSpd = 0;
+static uint8_t pcMecFlags = 0;
+static unsigned long pcMecUntilMs = 0;
 static uint8_t s3SavedEspCh = 1;
+static uint8_t mecSavedEspCh = 1;
+static uint8_t mecHopCh = 1;
+static unsigned long lastMecChanHop = 0;
 static volatile uint8_t s3RestoreChPending = 0;
+
+static void clearStaleMecanumTelem(bool clearAckCache = false) {
+  telemetry.hasTelem = false;
+  telemetry.ultraMm = 0;
+  telemetry.tofMm[0] = 0;
+  telemetry.tofMm[1] = 0;
+  telemetry.mecUsMm[0] = 0;
+  telemetry.mecUsMm[1] = 0;
+  for (int i = 0; i < 5; i++) telemetry.mecTofMm[i] = 0;
+  for (int i = 0; i < 8; i++) telemetry.mecColMin[i] = 4000;
+  telemetry.mecTof8Ok = false;
+  for (int i = 0; i < 4; i++) telemetry.wheelMmS[i] = 0;
+  for (int i = 0; i < 3; i++) telemetry.gyro[i] = 0.0f;
+  telemetry.acc[0] = 0.0f;
+  telemetry.acc[1] = 0.0f;
+  telemetry.acc[2] = 1.0f;
+  telemetry.calFlags = 0;
+  telemetry.magCoverage = 0;
+  telemetry.autoState = AUTO_CRUISE_CLEAR;
+  portENTER_CRITICAL(&s3CacheMux);
+  mecCacheTelemMs = 0;
+  mecCacheExtMs = 0;
+  if (clearAckCache) mecCacheAckMs = 0;
+  portEXIT_CRITICAL(&s3CacheMux);
+}
+
+static inline void enqueueMecPcCmd(const RoverPkt* m) {
+  portENTER_CRITICAL(&pcBridgeMux);
+  uint8_t next = (uint8_t)((mecCmdQHead + 1u) % MEC_CMD_Q_CAP);
+  if (next == mecCmdQTail) {
+    mecCmdQTail = (uint8_t)((mecCmdQTail + 1u) % MEC_CMD_Q_CAP);
+  }
+  memcpy(&mecCmdQ[mecCmdQHead], m, sizeof(RoverPkt));
+  mecCmdQHead = next;
+  portEXIT_CRITICAL(&pcBridgeMux);
+}
 
 static bool parsePcBridgeBytes(const uint8_t* raw, size_t len, bool fromUsb) {
   if (!raw || len < 4u) return false;
-  if (raw[0] != R2WD_PC_SOF0 || raw[1] != R2WD_PC_SOF1 || raw[3] != R2WD_PC_VER) return false;
-  if (raw[2] == R2WD_PC_PKT_CMD && len >= sizeof(PcBridgeCmdPkt)) {
-    const PcBridgeCmdPkt* p = (const PcBridgeCmdPkt*)raw;
-    if (rover2wd_crc16(raw, sizeof(PcBridgeCmdPkt) - sizeof(uint16_t)) != p->crc16) return false;
-    portENTER_CRITICAL(&pcBridgeMux);
-    memcpy(&pendingPcCmd, p, sizeof(PcBridgeCmdPkt));
-    hasPendingPcCmd = true;
-    portEXIT_CRITICAL(&pcBridgeMux);
-    if (fromUsb) g_lastUsbPcRxMs = millis();
-    return true;
+  if (raw[0] == R2WD_PC_SOF0 && raw[1] == R2WD_PC_SOF1 && raw[3] == R2WD_PC_VER) {
+    if (raw[2] == R2WD_PC_PKT_CMD && len >= sizeof(PcBridgeCmdPkt)) {
+      const PcBridgeCmdPkt* p = (const PcBridgeCmdPkt*)raw;
+      if (rover2wd_crc16(raw, sizeof(PcBridgeCmdPkt) - sizeof(uint16_t)) != p->crc16) return false;
+      portENTER_CRITICAL(&pcBridgeMux);
+      memcpy(&pendingPcCmd, p, sizeof(PcBridgeCmdPkt));
+      hasPendingPcCmd = true;
+      portEXIT_CRITICAL(&pcBridgeMux);
+      if (fromUsb) g_lastUsbPcRxMs = millis();
+      return true;
+    }
+    if (raw[2] == R2WD_PC_PKT_TUNING && len >= sizeof(PcBridgeTuningPkt)) {
+      const PcBridgeTuningPkt* t = (const PcBridgeTuningPkt*)raw;
+      if (rover2wd_crc16(raw, sizeof(PcBridgeTuningPkt) - sizeof(uint16_t)) != t->crc16) return false;
+      portENTER_CRITICAL(&pcBridgeMux);
+      memcpy(&pendingPcTune, t, sizeof(PcBridgeTuningPkt));
+      hasPendingPcTune = true;
+      portEXIT_CRITICAL(&pcBridgeMux);
+      if (fromUsb) g_lastUsbPcRxMs = millis();
+      return true;
+    }
+    return false;
   }
-  if (raw[2] == R2WD_PC_PKT_TUNING && len >= sizeof(PcBridgeTuningPkt)) {
-    const PcBridgeTuningPkt* t = (const PcBridgeTuningPkt*)raw;
-    if (rover2wd_crc16(raw, sizeof(PcBridgeTuningPkt) - sizeof(uint16_t)) != t->crc16) return false;
-    portENTER_CRITICAL(&pcBridgeMux);
-    memcpy(&pendingPcTune, t, sizeof(PcBridgeTuningPkt));
-    hasPendingPcTune = true;
-    portEXIT_CRITICAL(&pcBridgeMux);
-    if (fromUsb) g_lastUsbPcRxMs = millis();
-    return true;
+  if (raw[0] == 0xAAu && raw[1] == 0x55u && len >= 6u) {
+    const uint8_t pLen = raw[3];
+    if (pLen <= 58u && len >= (size_t)(pLen + 6u)) {
+      const uint16_t expCrc = ((uint16_t)raw[4u + pLen] << 8) | raw[5u + pLen];
+      if (rover2wd_crc16(raw + 2, (size_t)(pLen + 2u)) != expCrc) return false;
+      if (raw[2] == 0x01u && pLen >= sizeof(RoverPkt)) {
+        const RoverPkt* m = (const RoverPkt*)(raw + 4);
+        if (m->magic == PKT_MAGIC && m->type >= PKT_PING && m->type <= PKT_CALIB &&
+            m->mode < MODE_COUNT && m->speed <= 100u) {
+          enqueueMecPcCmd(m);
+          if (fromUsb) g_lastUsbPcRxMs = millis();
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  if (raw[0] == PKT_MAGIC && len >= sizeof(RoverPkt)) {
+    const RoverPkt* m = (const RoverPkt*)raw;
+    if (m->type >= PKT_PING && m->type <= PKT_CALIB &&
+        m->mode < MODE_COUNT && m->speed <= 100u) {
+      enqueueMecPcCmd(m);
+      if (fromUsb) g_lastUsbPcRxMs = millis();
+      return true;
+    }
   }
   return false;
 }
 
 static void processUsbPcSerial() {
-  static uint8_t sBuf[64];
+  static uint8_t sBuf[72];
   static size_t sLen = 0;
   int budget = 128;
   while (Serial.available() > 0 && budget-- > 0) {
@@ -449,41 +532,75 @@ static void processUsbPcSerial() {
       sLen = sizeof(sBuf) - 1;
     }
     sBuf[sLen++] = (uint8_t)c;
-    while (sLen >= 4u) {
-      if (sBuf[0] != R2WD_PC_SOF0) {
+    while (sLen >= 2u) {
+      if (sBuf[0] != R2WD_PC_SOF0 && sBuf[0] != 0xAAu && sBuf[0] != PKT_MAGIC) {
         size_t skip = 1u;
-        while (skip < sLen && sBuf[skip] != R2WD_PC_SOF0) ++skip;
+        while (skip < sLen && sBuf[skip] != R2WD_PC_SOF0 && sBuf[skip] != 0xAAu && sBuf[skip] != PKT_MAGIC) ++skip;
         sLen -= skip;
         if (sLen > 0u) memmove(sBuf, sBuf + skip, sLen);
         continue;
       }
-      if (sBuf[1] != R2WD_PC_SOF1 || sBuf[3] != R2WD_PC_VER) {
-        memmove(sBuf, sBuf + 1, --sLen);
-        continue;
-      }
-      size_t need = 0;
-      if (sBuf[2] == R2WD_PC_PKT_CMD) need = sizeof(PcBridgeCmdPkt);
-      else if (sBuf[2] == R2WD_PC_PKT_TUNING) need = sizeof(PcBridgeTuningPkt);
-      else {
-        memmove(sBuf, sBuf + 1, --sLen);
-        continue;
-      }
-      if (sLen < need) break;
-      if (parsePcBridgeBytes(sBuf, need, true)) {
-        sLen -= need;
-        if (sLen > 0u) memmove(sBuf, sBuf + need, sLen);
-      } else {
-        memmove(sBuf, sBuf + 1, --sLen);
+      if (sBuf[0] == R2WD_PC_SOF0) {
+        if (sLen < 4u) break;
+        if (sBuf[1] != R2WD_PC_SOF1 || sBuf[3] != R2WD_PC_VER) {
+          memmove(sBuf, sBuf + 1, --sLen);
+          continue;
+        }
+        size_t need = 0;
+        if (sBuf[2] == R2WD_PC_PKT_CMD) need = sizeof(PcBridgeCmdPkt);
+        else if (sBuf[2] == R2WD_PC_PKT_TUNING) need = sizeof(PcBridgeTuningPkt);
+        else {
+          memmove(sBuf, sBuf + 1, --sLen);
+          continue;
+        }
+        if (sLen < need) break;
+        if (parsePcBridgeBytes(sBuf, need, true)) {
+          sLen -= need;
+          if (sLen > 0u) memmove(sBuf, sBuf + need, sLen);
+        } else {
+          memmove(sBuf, sBuf + 1, --sLen);
+        }
+      } else if (sBuf[0] == 0xAAu) {
+        if (sLen < 4u) break;
+        if (sBuf[1] != 0x55u || sBuf[3] > 58u) {
+          memmove(sBuf, sBuf + 1, --sLen);
+          continue;
+        }
+        size_t need = (size_t)sBuf[3] + 6u;
+        if (sLen < need) break;
+        if (parsePcBridgeBytes(sBuf, need, true)) {
+          sLen -= need;
+          if (sLen > 0u) memmove(sBuf, sBuf + need, sLen);
+        } else {
+          memmove(sBuf, sBuf + 1, --sLen);
+        }
+      } else { // PKT_MAGIC (0xA7)
+        if (sBuf[1] < PKT_PING || sBuf[1] > PKT_CALIB) {
+          memmove(sBuf, sBuf + 1, --sLen);
+          continue;
+        }
+        const size_t need = sizeof(RoverPkt);
+        if (sLen < need) break;
+        if (parsePcBridgeBytes(sBuf, need, true)) {
+          sLen -= need;
+          if (sLen > 0u) memmove(sBuf, sBuf + need, sLen);
+        } else {
+          memmove(sBuf, sBuf + 1, --sLen);
+        }
       }
     }
   }
 }
+
+void sendPacketEx(uint8_t type, int8_t x, int8_t y, int8_t z, int16_t arg, uint8_t flags, uint8_t speedOverride);
 
 static void drainPendingPcCommands(unsigned long now) {
   PcBridgeCmdPkt cmd;
   bool doCmd = false;
   PcBridgeTuningPkt tune;
   bool doTune = false;
+  RoverPkt mecCmds[MEC_CMD_Q_CAP];
+  uint8_t nMec = 0;
   portENTER_CRITICAL(&pcBridgeMux);
   if (hasPendingPcCmd) {
     memcpy(&cmd, &pendingPcCmd, sizeof(cmd));
@@ -495,7 +612,90 @@ static void drainPendingPcCommands(unsigned long now) {
     hasPendingPcTune = false;
     doTune = true;
   }
+  while (mecCmdQTail != mecCmdQHead && nMec < MEC_CMD_Q_CAP) {
+    memcpy(&mecCmds[nMec++], &mecCmdQ[mecCmdQTail], sizeof(RoverPkt));
+    mecCmdQTail = (uint8_t)((mecCmdQTail + 1u) % MEC_CMD_Q_CAP);
+  }
   portEXIT_CRITICAL(&pcBridgeMux);
+
+  if (nMec > 0 && telemetry.devMode == DEV_ROVER) {
+    const bool localBrake = (digitalRead(BTN_BRAKE_PIN) == LOW);
+    const bool localStickActive = localBrake || ui.inMenu || (telemetry.curX != 0 || telemetry.curY != 0 || telemetry.curZ != 0);
+    for (uint8_t idx = 0; idx < nMec; ++idx) {
+      const RoverPkt& mecCmd = mecCmds[idx];
+      if (mecCmd.type == PKT_STOP) {
+        pcMecX = 0;
+        pcMecY = 0;
+        pcMecZ = 0;
+        pcMecSpd = 0;
+        pcMecUntilMs = 0;
+        if (telemetry.roverMode == MODE_AUTO || telemetry.semiAuto) {
+          telemetry.roverMode = MODE_NORMAL;
+          telemetry.semiAuto = false;
+          modeLockUntil = now + 800UL;
+        }
+        sendPacketEx(PKT_STOP, 0, 0, 0, 0, 0, 0);
+      } else if (mecCmd.type == PKT_MODE) {
+        if (!localBrake) {
+          telemetry.roverMode = mecCmd.mode % MODE_COUNT;
+          telemetry.semiAuto = (telemetry.roverMode == MODE_AUTO);
+          telemetry.crashProtect = !(mecCmd.flags & FLAG_CRASH_OFF);
+          if (mecCmd.speed > 0 && mecCmd.speed <= 100) {
+            if (telemetry.roverMode == MODE_AUTO) {
+              telemetry.autoSpeed = mecCmd.speed;
+              if (telemetry.speedLimit < mecCmd.speed) telemetry.speedLimit = mecCmd.speed;
+            } else {
+              telemetry.speedLimit = mecCmd.speed;
+            }
+            pcMecSpd = mecCmd.speed;
+          }
+          pcMecFlags = mecCmd.flags;
+          modeLockUntil = now + 800UL;
+          sendPacketEx(PKT_MODE, 0, 0, 0, mecCmd.arg, mecCmd.flags, mecCmd.speed);
+        }
+      } else if (mecCmd.type == PKT_DRIVE) {
+        if (now >= modeLockUntil && !localBrake) {
+          if (mecCmd.mode < MODE_COUNT && mecCmd.mode != telemetry.roverMode) {
+            telemetry.roverMode = mecCmd.mode;
+            telemetry.semiAuto = (mecCmd.mode == MODE_AUTO);
+            modeLockUntil = now + 500UL;
+          }
+          telemetry.crashProtect = !(mecCmd.flags & FLAG_CRASH_OFF);
+        }
+        const uint8_t effSpd = (mecCmd.speed > 0 && mecCmd.speed <= 100) ? mecCmd.speed : telemetry.speedLimit;
+        if (mecCmd.speed > 0 && mecCmd.speed <= 100 && !localStickActive && now >= modeLockUntil) {
+          if (telemetry.roverMode == MODE_AUTO) telemetry.autoSpeed = mecCmd.speed;
+          else telemetry.speedLimit = mecCmd.speed;
+        }
+        if (mecCmd.x == 0 && mecCmd.y == 0 && mecCmd.z == 0) {
+          pcMecX = 0;
+          pcMecY = 0;
+          pcMecZ = 0;
+          pcMecFlags = mecCmd.flags;
+          pcMecSpd = effSpd;
+          pcMecUntilMs = 0;
+          if (!localStickActive) {
+            sendPacketEx(PKT_DRIVE, 0, 0, 0, 0, mecCmd.flags, effSpd);
+          }
+        } else if (!localBrake && !ui.inMenu) {
+          pcMecX = constrain(mecCmd.x, (int8_t)-100, (int8_t)100);
+          pcMecY = constrain(mecCmd.y, (int8_t)-100, (int8_t)100);
+          pcMecZ = constrain(mecCmd.z, (int8_t)-100, (int8_t)100);
+          pcMecSpd = effSpd;
+          pcMecFlags = mecCmd.flags;
+          pcMecUntilMs = now + 550UL;
+        }
+      } else if (mecCmd.type == PKT_HEADING_RESET || mecCmd.type == PKT_ROTATE ||
+                 mecCmd.type == PKT_CALIB || mecCmd.type == PKT_PING) {
+        if (mecCmd.type == PKT_HEADING_RESET || (mecCmd.type == PKT_CALIB && mecCmd.arg == CAL_ZERO_YAW)) {
+          localYaw = 0.0f;
+          telemetry.roverHeading = 0;
+          telemetry.imuYawDeg = 0.0f;
+        }
+        sendPacketEx(mecCmd.type, mecCmd.x, mecCmd.y, mecCmd.z, mecCmd.arg, mecCmd.flags, mecCmd.speed);
+      }
+    }
+  }
 
   if (doTune) {
     if (tune.max_pwm_pct >= 15 && tune.max_pwm_pct <= 95) {
@@ -584,6 +784,23 @@ void setWifiChannelSafe(uint8_t ch, unsigned long now) {
     lastChanSwitchMs = now;
   }
   if (!telemetry.r2wdLinked) telemetry.r2wdWifiCh = currentWifiCh;
+}
+
+static void writeUsbMecFrame(uint8_t msgType, const uint8_t* payload, uint8_t len) {
+  if (!payload || len > 58u) return;
+  uint8_t frame[64];
+  frame[0] = 0xAAu;
+  frame[1] = 0x55u;
+  frame[2] = msgType;
+  frame[3] = len;
+  memcpy(frame + 4, payload, len);
+  const uint16_t crc = rover2wd_crc16(frame + 2, (size_t)(len + 2u));
+  frame[4u + len] = (uint8_t)((crc >> 8) & 0xFFu);
+  frame[5u + len] = (uint8_t)(crc & 0xFFu);
+  const size_t total = (size_t)len + 6u;
+  if ((size_t)Serial.availableForWrite() >= total) {
+    Serial.write(frame, total);
+  }
 }
 
 static bool ensureEspNowPeer(const uint8_t* mac, uint8_t* targetMac, bool& locked, const char* lockMsg) {
@@ -826,6 +1043,49 @@ void processEspNowRxQueue(unsigned long now) {
       telemetry.hasTelem = true; telemetry.lastTelemMs = now;
       lastAckTime = now;
       telemetry.linked = true;
+      telemetry.c3Linked = true;
+      telemetry.rpAlive = true;
+      telemetry.lastC3AckMs = now;
+      portENTER_CRITICAL(&s3CacheMux);
+      memcpy(mecCacheTelem, data, sizeof(TelemPkt));
+      mecCacheTelemMs = now;
+      portEXIT_CRITICAL(&s3CacheMux);
+      if (telemetry.devMode == DEV_ROVER) {
+        writeUsbMecFrame(0x02u, data, (uint8_t)len);
+      }
+      continue;
+    }
+
+    if (len == (int)sizeof(MecanumExtPkt) && data[0] == PKT_MAGIC && data[1] == PKT_TELEM_EXT) {
+      if (!ensureEspNowPeer(mac, targetRoverMac, roverLocked, nullptr)) continue;
+      const MecanumExtPkt* me = (const MecanumExtPkt*)data;
+      telemetry.c3Linked = true;
+      telemetry.lastC3AckMs = now;
+      const bool rpOk = (me->flags & FLAG_RP_ALIVE) != 0;
+      telemetry.rpAlive = rpOk;
+      telemetry.linked = rpOk;
+      if (rpOk) {
+        lastAckTime = now;
+        telemetry.mecUsMm[0] = me->usMm[0];
+        telemetry.mecUsMm[1] = me->usMm[1];
+        for (int i = 0; i < 5; i++) telemetry.mecTofMm[i] = me->tofMm[i];
+        for (int i = 0; i < 8; i++) telemetry.mecColMin[i] = me->colMin[i];
+        telemetry.mecTof8Ok = ((me->flags & FLAG_TOF8_OK) != 0);
+        telemetry.autoState = (me->autoState < AUTO_STATE_COUNT) ? me->autoState : AUTO_CRUISE_CLEAR;
+        if (now >= modeLockUntil && me->mode < MODE_COUNT) {
+          telemetry.roverMode = me->mode;
+          telemetry.semiAuto = (me->mode == MODE_AUTO);
+        }
+        portENTER_CRITICAL(&s3CacheMux);
+        memcpy(mecCacheExt, data, sizeof(MecanumExtPkt));
+        mecCacheExtMs = now;
+        portEXIT_CRITICAL(&s3CacheMux);
+        if (telemetry.devMode == DEV_ROVER) {
+          writeUsbMecFrame(0x0Au, data, (uint8_t)len);
+        }
+      } else {
+        clearStaleMecanumTelem(false);
+      }
       continue;
     }
 
@@ -833,19 +1093,45 @@ void processEspNowRxQueue(unsigned long now) {
     const RoverPkt* p = (const RoverPkt*)data;
     if (p->magic != PKT_MAGIC || p->type != PKT_ACK) continue;
 
-    ensureEspNowPeer(mac, targetRoverMac, roverLocked, nullptr);
-    lastAckTime = now;
-    telemetry.linked = true;
-    if (now >= modeLockUntil) {
+    if (!ensureEspNowPeer(mac, targetRoverMac, roverLocked, nullptr)) continue;
+    telemetry.c3Linked = true;
+    telemetry.lastC3AckMs = now;
+    bool rpOk = true;
+    if (p->flags & FLAG_C3_BRIDGE) {
+      rpOk = (p->flags & FLAG_RP_ALIVE) != 0;
+      telemetry.rpAlive = rpOk;
+      telemetry.linked = rpOk;
+      if (rpOk) {
+        lastAckTime = now;
+      } else {
+        clearStaleMecanumTelem(false);
+      }
+    } else {
+      telemetry.rpAlive = true;
+      telemetry.linked = true;
+      lastAckTime = now;
+    }
+    if (now >= modeLockUntil && telemetry.linked && p->mode < MODE_COUNT) {
       telemetry.roverMode = p->mode;
       telemetry.semiAuto = (p->mode == MODE_AUTO);
     }
     telemetry.roverSpeed = p->speed;
-    telemetry.autoState = (uint8_t)p->x;
+    if (rpOk && p->x >= 0 && p->x < AUTO_STATE_COUNT) {
+      telemetry.autoState = (uint8_t)p->x;
+    } else if (!rpOk) {
+      telemetry.autoState = AUTO_CRUISE_CLEAR;
+    }
+    portENTER_CRITICAL(&s3CacheMux);
+    memcpy(mecCacheAck, data, sizeof(RoverPkt));
+    mecCacheAckMs = now;
+    portEXIT_CRITICAL(&s3CacheMux);
+    if (telemetry.devMode == DEV_ROVER) {
+      writeUsbMecFrame(0x06u, data, (uint8_t)len);
+    }
 
     static bool prevImpactFlag = false;
     static unsigned long lastImpactBuzzMs = 0;
-    bool currentImpactFlag = ((p->flags & FLAG_IMPACT) != 0);
+    bool currentImpactFlag = rpOk && ((p->flags & FLAG_IMPACT) != 0);
     if (currentImpactFlag && !prevImpactFlag && (now - lastImpactBuzzMs >= 1500)) {
       lastImpactBuzzMs = now;
       if (telemetry.hapticsOn) {
@@ -854,13 +1140,13 @@ void processEspNowRxQueue(unsigned long now) {
     }
     prevImpactFlag = currentImpactFlag;
 
-    if (telemetry.calFlags & CAL_MAG_OK) {
+    if (rpOk && (telemetry.calFlags & CAL_MAG_OK)) {
       telemetry.roverHeading = (int16_t)(((p->arg % 360) + 360) % 360);
     }
   }
 }
 
-void sendPacket(uint8_t type, int8_t x, int8_t y, int8_t z, int16_t arg, uint8_t flags) {
+void sendPacketEx(uint8_t type, int8_t x, int8_t y, int8_t z, int16_t arg, uint8_t flags, uint8_t speedOverride) {
   RoverPkt pkt = {};
   pkt.magic = PKT_MAGIC;
   pkt.type = type;
@@ -868,22 +1154,35 @@ void sendPacket(uint8_t type, int8_t x, int8_t y, int8_t z, int16_t arg, uint8_t
   pkt.y = y;
   pkt.z = z;
   uint8_t effAutoSpd = min(telemetry.autoSpeed, telemetry.speedLimit);
-  pkt.speed = (flags & FLAG_TURBO) ? 100 : ((telemetry.semiAuto || telemetry.roverMode == MODE_AUTO) ? effAutoSpd : telemetry.speedLimit);
-  if (telemetry.semiAuto) telemetry.roverMode = MODE_AUTO;
-  pkt.mode = telemetry.roverMode;
-  uint8_t sysFlags = (telemetry.semiAuto || telemetry.roverMode == MODE_AUTO ? FLAG_AUTO : 0) |
-                     (telemetry.crashProtect ? 0 : FLAG_CRASH_OFF);
-  pkt.flags = flags | sysFlags;
+  uint8_t baseSpd = (speedOverride > 0 && speedOverride <= 100) ? speedOverride
+                    : ((telemetry.semiAuto || telemetry.roverMode == MODE_AUTO) ? effAutoSpd : telemetry.speedLimit);
+  pkt.speed = (type == PKT_STOP) ? 0 : ((flags & FLAG_TURBO) ? 100 : baseSpd);
+  if (type == PKT_STOP) {
+    telemetry.semiAuto = false;
+    if (telemetry.roverMode == MODE_AUTO) telemetry.roverMode = MODE_NORMAL;
+    pkt.mode = telemetry.roverMode;
+    pkt.flags = (uint8_t)((flags & ~FLAG_AUTO) | (telemetry.crashProtect ? 0 : FLAG_CRASH_OFF));
+  } else {
+    if (telemetry.semiAuto) telemetry.roverMode = MODE_AUTO;
+    pkt.mode = telemetry.roverMode;
+    uint8_t sysFlags = (telemetry.semiAuto || telemetry.roverMode == MODE_AUTO ? FLAG_AUTO : 0) |
+                       (telemetry.crashProtect ? 0 : FLAG_CRASH_OFF);
+    pkt.flags = flags | sysFlags;
+  }
   pkt.seq = ++packetSeq;
   pkt.arg = (type == PKT_DRIVE) ? 0 : arg;
 
   static const uint8_t bcastMac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-  if (roverLocked && telemetry.linked) {
+  if (roverLocked && (telemetry.linked || telemetry.c3Linked)) {
     esp_now_send(targetRoverMac, (uint8_t*)&pkt, sizeof(pkt));
   } else {
     esp_now_send(bcastMac, (uint8_t*)&pkt, sizeof(pkt));
-    if (roverLocked) esp_now_send(targetRoverMac, (uint8_t*)&pkt, sizeof(pkt));
+    if (roverLocked && type != PKT_DRIVE) esp_now_send(targetRoverMac, (uint8_t*)&pkt, sizeof(pkt));
   }
+}
+
+void sendPacket(uint8_t type, int8_t x, int8_t y, int8_t z, int16_t arg, uint8_t flags) {
+  sendPacketEx(type, x, y, z, arg, flags, 0);
 }
 
 uint8_t r2wdEffMode(int16_t thrPm, int16_t strPm) {
@@ -1190,6 +1489,10 @@ void handleMenuAction(int act) {
         r2wdHopCh = 1;
         last2wdChanHop = millis();
         setWifiChannelSafe(1, millis());
+      } else if (telemetry.devMode == DEV_ROVER && !telemetry.c3Linked && !telemetry.linked) {
+        mecHopCh = mecSavedEspCh;
+        lastMecChanHop = millis();
+        setWifiChannelSafe(mecSavedEspCh, millis());
       }
       haptics.play(FX_MODE_SWITCH);
       savePreferences();
@@ -1259,13 +1562,19 @@ void handleMenuAction(int act) {
       break;
     case ACT_CTRL:
     case ACT_AIR_AXIS:
-    case ACT_SPEED:
     case ACT_DEADZONE:
     case ACT_EXPO:
     case ACT_TRIM_FWD:
     case ACT_TRIM_STR:
     case ACT_TRIM_YAW:
     case ACT_GYRO_SMOOTH:
+      haptics.play(FX_CLICK);
+      break;
+    case ACT_SPEED:
+      if (telemetry.devMode == DEV_ROVER) {
+        modeLockUntil = millis() + 400;
+        sendPacket(PKT_MODE, 0, 0, 0, 0, 0);
+      }
       haptics.play(FX_CLICK);
       break;
     case ACT_HAPTICS:
@@ -1292,8 +1601,17 @@ void handleMenuAction(int act) {
       break;
     case ACT_CAL_JOY: calibrateJoystick(); haptics.play(FX_DOUBLE_CLICK); break;
     case ACT_CAL_AIR: qmi.calibrateZero(); localYaw = 0.0f; filteredPitch = 0.0f; filteredRoll = 0.0f; haptics.play(FX_DOUBLE_CLICK); break;
-    case ACT_CAL_LEVEL: sendPacket(PKT_CALIB, 0, 0, 0, CAL_LEVEL, 0); break;
-    case ACT_ZERO_YAW: localYaw = 0.0f; sendPacket(PKT_HEADING_RESET, 0, 0, 0, 0, 0); break;
+    case ACT_CAL_LEVEL:
+      sendPacket(PKT_CALIB, 0, 0, 0, CAL_LEVEL, 0);
+      haptics.play(FX_DOUBLE_CLICK);
+      break;
+    case ACT_ZERO_YAW:
+      localYaw = 0.0f;
+      telemetry.roverHeading = 0;
+      telemetry.imuYawDeg = 0.0f;
+      sendPacket(PKT_HEADING_RESET, 0, 0, 0, 0, 0);
+      haptics.play(FX_DOUBLE_CLICK);
+      break;
     case ACT_R2WD_MODE:
       r2wdLocalInputAt = millis();
       r2wdModeAuthoritativeUntil = millis() + 1200;
@@ -1357,6 +1675,9 @@ void handleMenuAction(int act) {
 // ---------------- Setup ----------------
 void setup() {
   Serial.begin(115200);
+#if ARDUINO_USB_MODE && ARDUINO_USB_CDC_ON_BOOT
+  Serial.setTxTimeoutMs(0);
+#endif
   delay(100);
   Serial.printf("[REMOTE] Starting Waveshare ESP32-S3 Remote (reset_reason=%d)...\n", (int)esp_reset_reason());
 
@@ -1420,30 +1741,40 @@ void setup() {
   WiFi.setAutoReconnect(false);
   WiFi.setSleep(false);
   esp_wifi_set_ps(WIFI_PS_NONE);
+  WiFi.setTxPower(WIFI_POWER_11dBm);
+  esp_wifi_set_max_tx_power(44);
 
-  // Discover Rover / Router channel (load saved NVS channel for 2WD ESP-NOW)
+  // Discover Rover / Router channel (load saved NVS channel for 2WD & Mecanum ESP-NOW)
+  bool hasMecChKey = false;
   if (prefs.begin("s3remote", true)) {
     uint8_t savedCh = prefs.getUChar("r2wdCh", 1);
+    hasMecChKey = prefs.isKey("mecCh");
+    uint8_t savedMec = prefs.getUChar("mecCh", 1);
     prefs.end();
     if (savedCh >= 1 && savedCh <= 13) s3SavedEspCh = savedCh;
+    if (savedMec >= 1 && savedMec <= 13) mecSavedEspCh = savedMec;
   }
   int targetCh = s3SavedEspCh;
   if (telemetry.devMode != DEV_ROVER2WD) {
-    targetCh = 1;
-    int nNets = WiFi.scanNetworks(false, false, false, 150);
-    for (int i = 0; i < nNets; i++) {
-      String s = WiFi.SSID(i);
-      if (s == "Mecanum-Rover" || s == "rover2wd" || s == "REMOVED") {
-        targetCh = WiFi.channel(i);
-        break;
+    targetCh = mecSavedEspCh;
+    if (!hasMecChKey) {
+      int nNets = WiFi.scanNetworks(false, false, false, 150);
+      for (int i = 0; i < nNets; i++) {
+        String s = WiFi.SSID(i);
+        if (s == "Mecanum-Rover" || s == "rover2wd" || s == "REMOVED") {
+          targetCh = WiFi.channel(i);
+          break;
+        }
       }
+      WiFi.scanDelete();
     }
-    WiFi.scanDelete();
   }
   currentWifiCh = 0; // force initial channel lock via setWifiChannelSafe
   setWifiChannelSafe((uint8_t)targetCh, millis());
   r2wdHopCh = (uint8_t)targetCh;
   last2wdChanHop = millis();
+  mecHopCh = (uint8_t)targetCh;
+  lastMecChanHop = millis();
   telemetry.r2wdWifiCh = currentWifiCh;
   Serial.printf("[REMOTE] MAC: %s, Locked Ch: %d\n", WiFi.macAddress().c_str(), WiFi.channel());
 
@@ -1497,16 +1828,23 @@ void setup() {
       uint32_t lastDiscoverMs = 0;
       uint32_t lastFetchMs = 0;
       uint32_t lastUdpRelayMs = 0;
+      uint8_t lastBridgeDevMode = 255;
+      uint8_t mecAckTick = 0;
 
       for (;;) {
         const uint32_t nowMs = millis();
+        if (telemetry.devMode != lastBridgeDevMode) {
+          lastBridgeDevMode = telemetry.devMode;
+          lastDiscoverMs = 0;
+        }
         const bool onServerMap = (ui.view == VIEW_R2WD_SERVER_MAP);
         const bool usbPcActive = (g_lastUsbPcRxMs != 0UL) && ((nowMs - g_lastUsbPcRxMs) < 5000UL);
         const bool wifiConfigured = (strlen(S3_WIFI_SSID) > 0) && (strcmp(S3_WIFI_SSID, "YOUR_WIFI_SSID") != 0);
         const bool is2wd = (telemetry.devMode == DEV_ROVER2WD);
-        const bool wantBridgeWifi = is2wd && wifiConfigured && !usbPcActive && (nowMs >= wifiRetryAfterMs);
+        const bool isMec = (telemetry.devMode == DEV_ROVER);
+        const bool wantBridgeWifi = (is2wd || isMec) && wifiConfigured && !usbPcActive && (nowMs >= wifiRetryAfterMs);
         const bool allowBgPull = (!bgOneShotDone && !telemetry.srvMapValid &&
-                                  !telemetry.r2wdLinked && nowMs >= 8000UL);
+                                  !telemetry.r2wdLinked && !telemetry.c3Linked && nowMs >= 8000UL);
         const bool wantWifi = onServerMap || wantBridgeWifi || allowBgPull;
         const bool connected = (WiFi.status() == WL_CONNECTED);
         telemetry.srvWifiConnected = connected && wantWifi;
@@ -1516,7 +1854,7 @@ void setup() {
             wifiTrying = false;
             WiFi.disconnect(false);
             g_s3_wifi_active = false;
-            s3RestoreChPending = is2wd ? s3SavedEspCh : 1;
+            s3RestoreChPending = is2wd ? s3SavedEspCh : (isMec ? mecSavedEspCh : 1);
             Serial.println("[MAP-SYNC] Wi-Fi OFF -> returned to ESP-NOW");
           }
           vTaskDelay(pdMS_TO_TICKS(120));
@@ -1537,38 +1875,64 @@ void setup() {
             s3Http.on("/status", HTTP_GET, [&s3Http]() {
               s3Http.sendHeader("Access-Control-Allow-Origin", "*");
               const IPAddress ip = WiFi.localIP();
-              char jbuf[256];
+              const uint8_t dMode = telemetry.devMode;
+              const char* hname = (dMode == DEV_ROVER2WD) ? "rover2wd_s3" : ((dMode == DEV_ROVER) ? "mecanum_s3" : "arm_s3");
+              const bool rLinked = (dMode == DEV_ROVER2WD) ? telemetry.r2wdLinked : telemetry.linked;
+              const uint8_t rMode = (dMode == DEV_ROVER2WD) ? telemetry.r2wdMode : telemetry.roverMode;
+              char jbuf[320];
               snprintf(
                   jbuf,
                   sizeof(jbuf),
-                  "{\"ok\":true,\"hostname\":\"rover2wd_s3\",\"ip\":\"%u.%u.%u.%u\",\"rover_linked\":%s,"
-                  "\"wifi_channel\":%u,\"mode\":%u}",
+                  "{\"ok\":true,\"hostname\":\"%s\",\"dev_mode\":%u,\"ip\":\"%u.%u.%u.%u\",\"rover_linked\":%s,"
+                  "\"c3_linked\":%s,\"rp_alive\":%s,\"wifi_channel\":%u,\"mode\":%u}",
+                  hname, (unsigned)dMode,
                   ip[0], ip[1], ip[2], ip[3],
-                  telemetry.r2wdLinked ? "true" : "false",
+                  rLinked ? "true" : "false",
+                  (dMode == DEV_ROVER && telemetry.c3Linked) ? "true" : "false",
+                  (dMode == DEV_ROVER && telemetry.rpAlive) ? "true" : "false",
                   (unsigned)WiFi.channel(),
-                  (unsigned)telemetry.r2wdMode);
+                  (unsigned)rMode);
               s3Http.send(200, "application/json", jbuf);
             });
             s3Http.on("/telemetry.bin", HTTP_GET, [&s3Http]() {
               s3Http.sendHeader("Access-Control-Allow-Origin", "*");
               s3Http.sendHeader("Cache-Control", "no-store");
-              uint8_t outBuf[sizeof(RoverToS3Telemetry) + sizeof(RoverToS3TofGrid) + sizeof(RoverToS3AuxSensors)];
+              uint8_t outBuf[sizeof(RoverToS3Telemetry) + sizeof(RoverToS3TofGrid) + sizeof(RoverToS3AuxSensors) + 8];
               size_t outLen = 0;
               const uint32_t tNow = millis();
               portENTER_CRITICAL(&s3CacheMux);
-              const bool telemFresh = (s3CacheTelemMs != 0UL) && ((tNow - s3CacheTelemMs) < 2000UL);
-              const bool gridFresh = (s3CacheGridMs != 0UL) && ((tNow - s3CacheGridMs) < 2500UL);
-              const bool auxFresh = (s3CacheAuxMs != 0UL) && ((tNow - s3CacheAuxMs) < 2500UL);
-              if (telemFresh) {
-                memcpy(outBuf + outLen, s3CacheTelem, sizeof(RoverToS3Telemetry));
-                outLen += sizeof(RoverToS3Telemetry);
-                if (gridFresh) {
-                  memcpy(outBuf + outLen, s3CacheGrid, sizeof(RoverToS3TofGrid));
-                  outLen += sizeof(RoverToS3TofGrid);
+              if (telemetry.devMode == DEV_ROVER2WD) {
+                const bool telemFresh = (s3CacheTelemMs != 0UL) && ((tNow - s3CacheTelemMs) < 2000UL);
+                const bool gridFresh = (s3CacheGridMs != 0UL) && ((tNow - s3CacheGridMs) < 2500UL);
+                const bool auxFresh = (s3CacheAuxMs != 0UL) && ((tNow - s3CacheAuxMs) < 2500UL);
+                if (telemFresh) {
+                  memcpy(outBuf + outLen, s3CacheTelem, sizeof(RoverToS3Telemetry));
+                  outLen += sizeof(RoverToS3Telemetry);
+                  if (gridFresh) {
+                    memcpy(outBuf + outLen, s3CacheGrid, sizeof(RoverToS3TofGrid));
+                    outLen += sizeof(RoverToS3TofGrid);
+                  }
+                  if (auxFresh) {
+                    memcpy(outBuf + outLen, s3CacheAux, sizeof(RoverToS3AuxSensors));
+                    outLen += sizeof(RoverToS3AuxSensors);
+                  }
                 }
-                if (auxFresh) {
-                  memcpy(outBuf + outLen, s3CacheAux, sizeof(RoverToS3AuxSensors));
-                  outLen += sizeof(RoverToS3AuxSensors);
+              } else if (telemetry.devMode == DEV_ROVER) {
+                const bool allowTelem = telemetry.rpAlive;
+                const bool mtFresh = allowTelem && (mecCacheTelemMs != 0UL) && ((tNow - mecCacheTelemMs) < 2000UL);
+                const bool meFresh = allowTelem && (mecCacheExtMs != 0UL) && ((tNow - mecCacheExtMs) < 2500UL);
+                const bool maFresh = (mecCacheAckMs != 0UL) && ((tNow - mecCacheAckMs) < 2000UL);
+                if (mtFresh) {
+                  memcpy(outBuf + outLen, mecCacheTelem, sizeof(TelemPkt));
+                  outLen += sizeof(TelemPkt);
+                }
+                if (meFresh) {
+                  memcpy(outBuf + outLen, mecCacheExt, sizeof(MecanumExtPkt));
+                  outLen += sizeof(MecanumExtPkt);
+                }
+                if (maFresh) {
+                  memcpy(outBuf + outLen, mecCacheAck, sizeof(RoverPkt));
+                  outLen += sizeof(RoverPkt);
                 }
               }
               portEXIT_CRITICAL(&s3CacheMux);
@@ -1613,17 +1977,20 @@ void setup() {
             lastDiscoverMs = nowMs;
             if (udp.begin(0)) {
               IPAddress bcast = (~WiFi.subnetMask()) | WiFi.localIP();
-              udp.beginPacket(bcast, S3_DISCOVERY_PORT);
-              udp.print("ROVER2WD_DISCOVER");
+              const uint16_t discPort = isMec ? 8888u : (uint16_t)S3_DISCOVERY_PORT;
+              udp.beginPacket(bcast, discPort);
+              udp.print(isMec ? "MECANUM_DISCOVER" : "ROVER2WD_DISCOVER");
               udp.endPacket();
               const uint32_t waitEnd = millis() + 280UL;
               while ((int32_t)(waitEnd - millis()) > 0) {
                 int plen = udp.parsePacket();
-                if (plen > 20 && plen < 512) {
+                if (plen >= 10 && plen < 512) {
                   char jbuf[512];
                   int n = udp.read((uint8_t*)jbuf, sizeof(jbuf) - 1);
                   jbuf[n] = '\0';
-                  if (strstr(jbuf, "rover2wd_dashboard") != nullptr) {
+                  const bool matched = isMec ? (strstr(jbuf, "MECANUM_HUB_ACK") != nullptr)
+                                             : (strstr(jbuf, "rover2wd_dashboard") != nullptr);
+                  if (matched) {
                     srvIp = udp.remoteIP().toString();
                     hasDiscoveredPcIp = true;
                     snprintf(telemetry.srvIpStr, sizeof(telemetry.srvIpStr), "%s", srvIp.c_str());
@@ -1637,46 +2004,86 @@ void setup() {
             }
           }
 
-          if (s3UdpStarted && (hasDiscoveredPcIp || srvIp.length() > 0) && (nowMs - lastUdpRelayMs) >= 65UL) {
+          if (s3UdpStarted && (hasDiscoveredPcIp || srvIp.length() > 0) && (nowMs - lastUdpRelayMs) >= (isMec ? 45UL : 65UL)) {
             lastUdpRelayMs = nowMs;
-            uint8_t tCopy[sizeof(RoverToS3Telemetry)];
-            uint8_t gCopy[sizeof(RoverToS3TofGrid)];
-            uint8_t aCopy[sizeof(RoverToS3AuxSensors)];
-            bool sendT = false, sendG = false, sendA = false;
-            portENTER_CRITICAL(&s3CacheMux);
-            if (s3CacheTelemMs != 0UL && (nowMs - s3CacheTelemMs) < 2000UL) {
-              memcpy(tCopy, s3CacheTelem, sizeof(tCopy));
-              sendT = true;
-            }
-            if (s3CacheGridMs != 0UL && (nowMs - s3CacheGridMs) < 2500UL) {
-              memcpy(gCopy, s3CacheGrid, sizeof(gCopy));
-              sendG = true;
-            }
-            if (s3CacheAuxMs != 0UL && (nowMs - s3CacheAuxMs) < 2500UL) {
-              memcpy(aCopy, s3CacheAux, sizeof(aCopy));
-              sendA = true;
-            }
-            portEXIT_CRITICAL(&s3CacheMux);
             IPAddress dstIp;
-            if (sendT && dstIp.fromString(srvIp)) {
-              s3RelayUdp.beginPacket(dstIp, 14551);
-              s3RelayUdp.write(tCopy, sizeof(tCopy));
-              s3RelayUdp.endPacket();
-              if (sendG) {
-                s3RelayUdp.beginPacket(dstIp, 14551);
-                s3RelayUdp.write(gCopy, sizeof(gCopy));
-                s3RelayUdp.endPacket();
-              }
-              if (sendA) {
-                s3RelayUdp.beginPacket(dstIp, 14551);
-                s3RelayUdp.write(aCopy, sizeof(aCopy));
-                s3RelayUdp.endPacket();
+            if (dstIp.fromString(srvIp)) {
+              if (is2wd) {
+                uint8_t tCopy[sizeof(RoverToS3Telemetry)];
+                uint8_t gCopy[sizeof(RoverToS3TofGrid)];
+                uint8_t aCopy[sizeof(RoverToS3AuxSensors)];
+                bool sendT = false, sendG = false, sendA = false;
+                portENTER_CRITICAL(&s3CacheMux);
+                if (s3CacheTelemMs != 0UL && (nowMs - s3CacheTelemMs) < 2000UL) {
+                  memcpy(tCopy, s3CacheTelem, sizeof(tCopy));
+                  sendT = true;
+                }
+                if (s3CacheGridMs != 0UL && (nowMs - s3CacheGridMs) < 2500UL) {
+                  memcpy(gCopy, s3CacheGrid, sizeof(gCopy));
+                  sendG = true;
+                }
+                if (s3CacheAuxMs != 0UL && (nowMs - s3CacheAuxMs) < 2500UL) {
+                  memcpy(aCopy, s3CacheAux, sizeof(aCopy));
+                  sendA = true;
+                }
+                portEXIT_CRITICAL(&s3CacheMux);
+                if (sendT) {
+                  s3RelayUdp.beginPacket(dstIp, 14551);
+                  s3RelayUdp.write(tCopy, sizeof(tCopy));
+                  s3RelayUdp.endPacket();
+                  if (sendG) {
+                    s3RelayUdp.beginPacket(dstIp, 14551);
+                    s3RelayUdp.write(gCopy, sizeof(gCopy));
+                    s3RelayUdp.endPacket();
+                  }
+                  if (sendA) {
+                    s3RelayUdp.beginPacket(dstIp, 14551);
+                    s3RelayUdp.write(aCopy, sizeof(aCopy));
+                    s3RelayUdp.endPacket();
+                  }
+                }
+              } else if (isMec) {
+                uint8_t mtCopy[sizeof(TelemPkt)];
+                uint8_t meCopy[sizeof(MecanumExtPkt)];
+                uint8_t maCopy[sizeof(RoverPkt)];
+                bool sendMt = false, sendMe = false, sendMa = false;
+                const bool allowTelem = telemetry.rpAlive;
+                portENTER_CRITICAL(&s3CacheMux);
+                if (allowTelem && mecCacheTelemMs != 0UL && (nowMs - mecCacheTelemMs) < 2000UL) {
+                  memcpy(mtCopy, mecCacheTelem, sizeof(mtCopy));
+                  sendMt = true;
+                }
+                if (allowTelem && mecCacheExtMs != 0UL && (nowMs - mecCacheExtMs) < 2500UL) {
+                  memcpy(meCopy, mecCacheExt, sizeof(meCopy));
+                  sendMe = true;
+                }
+                if (mecCacheAckMs != 0UL && (nowMs - mecCacheAckMs) < 2000UL) {
+                  memcpy(maCopy, mecCacheAck, sizeof(maCopy));
+                  sendMa = true;
+                }
+                portEXIT_CRITICAL(&s3CacheMux);
+                if (sendMt) {
+                  s3RelayUdp.beginPacket(dstIp, 8888);
+                  s3RelayUdp.write(mtCopy, sizeof(mtCopy));
+                  s3RelayUdp.endPacket();
+                }
+                if (sendMe) {
+                  s3RelayUdp.beginPacket(dstIp, 8888);
+                  s3RelayUdp.write(meCopy, sizeof(meCopy));
+                  s3RelayUdp.endPacket();
+                }
+                mecAckTick++;
+                if (sendMa && (!sendMt || (mecAckTick % 4u) == 0u)) {
+                  s3RelayUdp.beginPacket(dstIp, 8888);
+                  s3RelayUdp.write(maCopy, sizeof(maCopy));
+                  s3RelayUdp.endPacket();
+                }
               }
             }
           }
 
           const uint32_t intervalMs = onServerMap ? 1000UL : 4000UL;
-          if ((onServerMap || !telemetry.srvMapValid) && (nowMs - lastFetchMs) >= intervalMs) {
+          if ((onServerMap || (!isMec && !telemetry.srvMapValid)) && (nowMs - lastFetchMs) >= intervalMs) {
             lastFetchMs = nowMs;
             String url = "http://" + srvIp + ":" + String(S3_SERVER_PORT) + "/api/s3_map";
             http.setTimeout(900);
@@ -1717,7 +2124,7 @@ void setup() {
               http.end();
             }
           }
-          if (!is2wd && !onServerMap && telemetry.srvMapValid) {
+          if (!is2wd && !isMec && !onServerMap && telemetry.srvMapValid) {
             bgOneShotDone = true;
             WiFi.disconnect(false);
             g_s3_wifi_active = false;
@@ -1733,7 +2140,7 @@ void setup() {
             wifiRetryAfterMs = nowMs + 18000UL;
             WiFi.disconnect(false);
             g_s3_wifi_active = false;
-            s3RestoreChPending = is2wd ? s3SavedEspCh : 1;
+            s3RestoreChPending = is2wd ? s3SavedEspCh : (isMec ? mecSavedEspCh : 1);
             Serial.println("[MAP-SYNC] Wi-Fi 'Ayush' unavailable -> parked on ESP-NOW");
           }
         } else {
@@ -1780,11 +2187,29 @@ void loop() {
     setWifiChannelSafe(rc, now);
     r2wdHopCh = rc;
     last2wdChanHop = now;
+    mecHopCh = rc;
+    lastMecChanHop = now;
   }
-  if (g_s3_wifi_active && telemetry.srvWifiConnected && currentWifiCh >= 1 && currentWifiCh <= 13 && currentWifiCh != s3SavedEspCh) {
-    s3SavedEspCh = currentWifiCh;
+  if (g_s3_wifi_active && telemetry.srvWifiConnected && currentWifiCh >= 1 && currentWifiCh <= 13) {
+    if (telemetry.devMode == DEV_ROVER2WD && currentWifiCh != s3SavedEspCh) {
+      s3SavedEspCh = currentWifiCh;
+      if (prefs.begin("s3remote", false)) {
+        prefs.putUChar("r2wdCh", s3SavedEspCh);
+        prefs.end();
+      }
+    } else if (telemetry.devMode == DEV_ROVER && currentWifiCh != mecSavedEspCh) {
+      mecSavedEspCh = currentWifiCh;
+      if (prefs.begin("s3remote", false)) {
+        prefs.putUChar("mecCh", mecSavedEspCh);
+        prefs.end();
+      }
+    }
+  } else if (!g_s3_wifi_active && telemetry.devMode == DEV_ROVER &&
+             (telemetry.c3Linked || telemetry.linked) &&
+             currentWifiCh >= 1 && currentWifiCh <= 13 && currentWifiCh != mecSavedEspCh) {
+    mecSavedEspCh = currentWifiCh;
     if (prefs.begin("s3remote", false)) {
-      prefs.putUChar("r2wdCh", s3SavedEspCh);
+      prefs.putUChar("mecCh", mecSavedEspCh);
       prefs.end();
     }
   }
@@ -1798,8 +2223,16 @@ void loop() {
   static int8_t encSpinZ = 0;
 
   // 1. Check Link Timeout & Auto Channel Hop if Unlinked
+  if (telemetry.c3Linked && (now - telemetry.lastC3AckMs > 1200)) {
+    telemetry.c3Linked = false;
+    telemetry.rpAlive = false;
+    telemetry.linked = false;
+    clearStaleMecanumTelem(true);
+  }
   if (telemetry.linked && (now - lastAckTime > 1200)) {
     telemetry.linked = false;
+    telemetry.rpAlive = false;
+    clearStaleMecanumTelem(false);
   }
   if (telemetry.r2wdLinked && (now - last2wdAckTime > 4000)) {
     telemetry.r2wdLinked = false;
@@ -1817,12 +2250,16 @@ void loop() {
       }
     }
   } else {
-    static unsigned long lastChanHop = 0;
-    static uint8_t hopCh = 1;
-    if (!telemetry.linked && !telemetry.armLinked && (now - lastChanHop > 600)) {
-      lastChanHop = now;
-      hopCh = (hopCh % 13) + 1;
-      setWifiChannelSafe(hopCh, now);
+    if (telemetry.linked || telemetry.c3Linked || telemetry.armLinked || g_s3_wifi_active) {
+      mecHopCh = currentWifiCh;
+      lastMecChanHop = now;
+    } else if (now > 1500) {
+      const unsigned long hopInterval = (mecHopCh == mecSavedEspCh || mecHopCh == 1) ? 900UL : 450UL;
+      if (now - lastMecChanHop >= hopInterval) {
+        lastMecChanHop = now;
+        mecHopCh = (mecHopCh % 13) + 1;
+        setWifiChannelSafe(mecHopCh, now);
+      }
     }
   }
 
@@ -1877,27 +2314,32 @@ void loop() {
       obsCloseActive = false;
       rearCloseActive = false;
     }
-  } else {
-    uint16_t minFrontRangeMm = 9999;
-    if (telemetry.ultraMm >= 25 && telemetry.ultraMm < minFrontRangeMm) minFrontRangeMm = telemetry.ultraMm;
-    if (telemetry.tofMm[0] >= 25 && telemetry.tofMm[0] < minFrontRangeMm) minFrontRangeMm = telemetry.tofMm[0];
-    if (telemetry.tofMm[1] >= 25 && telemetry.tofMm[1] < minFrontRangeMm) minFrontRangeMm = telemetry.tofMm[1];
+  } else if (telemetry.devMode == DEV_ROVER) {
+    if (telemetry.linked && telemetry.hasTelem) {
+      uint16_t minFrontRangeMm = 9999;
+      if (telemetry.mecTofMm[4] >= 25 && telemetry.mecTofMm[4] < minFrontRangeMm) minFrontRangeMm = telemetry.mecTofMm[4];
+      if (telemetry.ultraMm >= 25 && telemetry.ultraMm < minFrontRangeMm) minFrontRangeMm = telemetry.ultraMm;
+      if (telemetry.tofMm[0] >= 25 && telemetry.tofMm[0] < minFrontRangeMm) minFrontRangeMm = telemetry.tofMm[0];
+      if (telemetry.tofMm[1] >= 25 && telemetry.tofMm[1] < minFrontRangeMm) minFrontRangeMm = telemetry.tofMm[1];
 
-    if (!obsCloseActive) {
-      if (minFrontRangeMm < 200) {
-        obsCloseActive = true;
-        if (now - lastObsBuzzMs >= 1500) {
-          lastObsBuzzMs = now;
-          if (telemetry.hapticsOn) {
-            haptics.play(FX_ALERT);
+      if (!obsCloseActive) {
+        if (minFrontRangeMm < 200) {
+          obsCloseActive = true;
+          if (now - lastObsBuzzMs >= 1500) {
+            lastObsBuzzMs = now;
+            if (telemetry.hapticsOn) {
+              haptics.play(FX_ALERT);
+            }
           }
         }
-      }
-    } else {
-      if (minFrontRangeMm > 250) {
+      } else if (minFrontRangeMm > 250) {
         obsCloseActive = false;
       }
+    } else {
+      obsCloseActive = false;
     }
+  } else {
+    obsCloseActive = false;
   }
 
   // 2. Battery Monitoring
@@ -2153,7 +2595,9 @@ void loop() {
     }
   }
   lastEncSw = encSw;
-  if (telemetry.hasTelem && now - telemetry.lastTelemMs > 1500) telemetry.hasTelem = false;
+  if (telemetry.hasTelem && now - telemetry.lastTelemMs > 1500) {
+    clearStaleMecanumTelem(false);
+  }
   if (telemetry.armLinked && now - telemetry.lastArmTelemMs > 1500) telemetry.armLinked = false;
 
   // 5. Joystick Menu Navigation (Active only when ui.inMenu is true)
@@ -2357,6 +2801,10 @@ void loop() {
       r2wdHopCh = 1;
       last2wdChanHop = now;
       setWifiChannelSafe(1, now);
+    } else if (telemetry.devMode == DEV_ROVER && !telemetry.c3Linked && !telemetry.linked) {
+      mecHopCh = mecSavedEspCh;
+      lastMecChanHop = now;
+      setWifiChannelSafe(mecSavedEspCh, now);
     }
     haptics.play(FX_MODE_SWITCH);
     savePreferences();
@@ -2365,6 +2813,11 @@ void loop() {
   }
 
   if (brakeBtn && !lastBrakeState && telemetry.devMode == DEV_ROVER) {
+    if (telemetry.roverMode == MODE_AUTO || telemetry.semiAuto) {
+      telemetry.roverMode = MODE_NORMAL;
+      telemetry.semiAuto = false;
+      modeLockUntil = now + 800UL;
+    }
     sendPacket(PKT_STOP, 0, 0, 0, 0, 0); // Immediate dynamic brake stop
   }
   if (brakeBtn && !lastBrakeState && telemetry.devMode == DEV_ROVER2WD && !ui.inMenu) {
@@ -2785,19 +3238,33 @@ void loop() {
       send2wdPacket(thrPm, strPm, s3Flags);
     }
   } else {
-    // Mecanum Rover Control Transmission
+    // Mecanum Rover Control Transmission (local S3 controls override PC dashboard commands)
     static unsigned long lastTxTime = 0;
     static int8_t prevX = 0, prevY = 0, prevZ = 0;
     static uint8_t prevFlags = 0;
     bool isEncSpinning = (now < encSpinUntil);
-    bool cmdChanged = (abs(cmdX - prevX) >= 2 || abs(cmdY - prevY) >= 2 || abs(cmdZ - prevZ) >= 2 || flags != prevFlags || isEncSpinning);
-    if ((cmdChanged && (now - lastTxTime >= 8)) || (now - lastTxTime >= 20)) {
+    int8_t txX = cmdX, txY = cmdY, txZ = cmdZ;
+    uint8_t txFlags = flags;
+    uint8_t txSpd = 0;
+    if (brakeBtn || cmdX != 0 || cmdY != 0 || cmdZ != 0) {
+      pcMecUntilMs = 0;
+    } else if (now < pcMecUntilMs) {
+      txX = pcMecX;
+      txY = pcMecY;
+      txZ = pcMecZ;
+      txFlags = (uint8_t)(flags | (pcMecFlags & (FLAG_TURBO | FLAG_CRAWL | FLAG_AUTO | FLAG_CRASH_OFF)));
+      txSpd = pcMecSpd;
+    }
+    bool cmdChanged = (abs(txX - prevX) >= 2 || abs(txY - prevY) >= 2 || abs(txZ - prevZ) >= 2 || txFlags != prevFlags || isEncSpinning);
+    const bool chSettled = (now - lastChanSwitchMs >= 20UL);
+    const unsigned long baseInterval = (telemetry.linked || telemetry.c3Linked) ? 20UL : 50UL;
+    if (chSettled && ((cmdChanged && (now - lastTxTime >= 8)) || (now - lastTxTime >= baseInterval))) {
       lastTxTime = now;
-      prevX = cmdX; prevY = cmdY; prevZ = cmdZ; prevFlags = flags;
+      prevX = txX; prevY = txY; prevZ = txZ; prevFlags = txFlags;
       if (brakeBtn) {
         sendPacket(PKT_STOP, 0, 0, 0, 0, 0);
       } else {
-        sendPacket(PKT_DRIVE, cmdX, cmdY, cmdZ, 0, flags);
+        sendPacketEx(PKT_DRIVE, txX, txY, txZ, 0, txFlags, txSpd);
       }
     }
   }

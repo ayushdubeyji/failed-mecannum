@@ -37,7 +37,7 @@
       <span>2WD:</span>
       <input type="text" id="fleetEndpoint2wd" placeholder="http://localhost:8080" aria-label="Rover2WD Dashboard URL">
       <span>MEC:</span>
-      <input type="text" id="fleetEndpointMec" placeholder="http://192.168.0.111:8090" aria-label="Mecanum Dashboard URL">
+      <input type="text" id="fleetEndpointMec" placeholder="http://192.168.0.105:8090" aria-label="Mecanum Dashboard URL">
       <button type="button" id="fleetApplyEndpointsBtn" class="ghost-btn">Connect</button>
       <button type="button" id="fleetEstopAllBtn" class="fleet-estop-all" title="Emergency stop ALL rovers">E-STOP ALL</button>
     </div>
@@ -357,9 +357,9 @@
         <span><strong style="color: #38bdf8;">Track:</strong> 138 mm</span>
         <span><strong style="color: #38bdf8;">Wheels:</strong> Ø67 × 35.3 mm</span>
         <span><strong style="color: #38bdf8;">Clearance:</strong> 11 mm</span>
-        <span><strong style="color: #10b981;">Sensors Height:</strong> 94 mm</span>
-        <span><strong style="color: #10b981;">ToF Array:</strong> 5x VL53L0X (FL/FR/RL/RR ±69.6, ±80mm + Pan/Tilt)</span>
-        <span><strong style="color: #f59e0b;">Ultrasonic:</strong> 2x Lateral (L/R ±51.5mm, ±90°)</span>
+        <span><strong style="color: #10b981;">8×8 Mast ToF:</strong> VL53L5CX (CH4, z=150mm, 0°)</span>
+        <span><strong style="color: #f59e0b;">4x Perimeter ToF:</strong> VL53L0X (CH0/1 L/R ±90°, CH2/3 RL/RR ±135°, z=94mm)</span>
+        <span><strong style="color: #38bdf8;">Mux &amp; IMU:</strong> TCA9548A 0x70 + CH5 MPU6050/Mag</span>
         <span><strong style="color: #a855f7;">Controller:</strong> RP2040 DIP-40 + ESP32-C3</span>
     </div>
 
@@ -368,19 +368,20 @@
         <div class="card">
             <div class="card-title">
                 <span>Motion Modes</span>
-                <span id="active-mode-label" style="color: var(--accent-green); font-weight: bold;">Holonomic</span>
+                <span id="active-mode-label" style="color: var(--accent-green); font-weight: bold;">Normal (Holo)</span>
             </div>
             <div class="mode-buttons">
-                <button class="btn-mode active" onclick="setMode(1)">1. Holonomic</button>
-                <button class="btn-mode" onclick="setMode(2)">2. Strafe</button>
-                <button class="btn-mode" onclick="setMode(3)">3. Pivot (Tank)</button>
-                <button class="btn-mode" onclick="setMode(4)">4. Diagonal</button>
-                <button class="btn-mode" onclick="setMode(5)">5. Head-Lock</button>
-                <button class="btn-mode" data-mode="7" onclick="setMode(7)" style="border-color: #10b981; color: #10b981;">7. Semi-Auto</button>
-                <button class="btn-mode" data-mode="9" onclick="setMode(9)" style="border-color: #f59e0b; color: #f59e0b;">9. Full Auto (VFH+)</button>
+                <button class="btn-mode active" data-mode="0" onclick="setMode(0)">0. Normal (Holo)</button>
+                <button class="btn-mode" data-mode="1" onclick="setMode(1)">1. Crawl</button>
+                <button class="btn-mode" data-mode="2" onclick="setMode(2)">2. Cruise</button>
+                <button class="btn-mode" data-mode="3" onclick="setMode(3)">3. Sport</button>
+                <button class="btn-mode" data-mode="4" onclick="setMode(4)">4. Field</button>
+                <button class="btn-mode" data-mode="5" onclick="setMode(5)">5. Head-Lock</button>
+                <button class="btn-mode" data-mode="8" onclick="setMode(8)" style="border-color: #10b981; color: #10b981;">8. Tank</button>
+                <button class="btn-mode" data-mode="9" onclick="setMode(9)" style="border-color: #f59e0b; color: #f59e0b;">9. Auto (Hybrid)</button>
             </div>
             <div style="margin-top: 8px; display: flex; justify-content: space-between; align-items: center;">
-                <span style="font-size: 0.78rem; color: #94a3b8;">Crash Protection (5x ToF + 2x Ultrasonic)</span>
+                <span style="font-size: 0.78rem; color: #94a3b8;">Crash Protection (8×8 Mast + 4x VL53L0X + IMU)</span>
                 <button id="btn-crash-prot" onclick="toggleCrashProt()" style="background: rgba(16, 185, 129, 0.2); color: #10b981; border: 1px solid #10b981; padding: 4px 10px; border-radius: 4px; font-size: 0.75rem; font-weight: bold; cursor: pointer;">ON (ALL MODES)</button>
             </div>
 
@@ -394,16 +395,7 @@
                 <div id="autonav-target-heading" style="font-size: 0.70rem; color: #64748b; font-family: monospace;">Target Heading: --°</div>
             </div>
 
-            <!-- Pan / Tilt Controls -->
-            <div class="card-title" style="margin-top: 10px;">Gimbal Servos</div>
-            <div class="slider-group">
-                <label><span>Pan: GP4</span><span id="pan-val">1500 us</span></label>
-                <input type="range" id="pan-slider" min="1000" max="2000" value="1500" oninput="updateGimbal()">
-            </div>
-            <div class="slider-group">
-                <label><span>Tilt: GP5</span><span id="tilt-val">1500 us</span></label>
-                <input type="range" id="tilt-slider" min="1000" max="2000" value="1500" oninput="updateGimbal()">
-            </div>
+            <!-- No Servos / No Gimbal on Mecanum Hardware -->
         </div>
 
         
@@ -456,10 +448,10 @@
             <div style="display: flex; gap: 6px; align-items: center; justify-content: space-between; margin-bottom: 10px;">
                 <div style="font-size: 0.72rem; color: var(--text-dim);">Micro-Docking:</div>
                 <div style="display: flex; gap: 4px;">
-                    <button class="mode-btn" style="padding: 4px 10px; font-size: 0.75rem;" onclick="microStep(0, 0.25, 0)">&larr; L</button>
+                    <button class="mode-btn" style="padding: 4px 10px; font-size: 0.75rem;" onclick="microStep(0, -0.25, 0)">&larr; L</button>
                     <button class="mode-btn" style="padding: 4px 10px; font-size: 0.75rem;" onclick="microStep(0.25, 0, 0)">&uarr; F</button>
                     <button class="mode-btn" style="padding: 4px 10px; font-size: 0.75rem;" onclick="microStep(-0.25, 0, 0)">&darr; B</button>
-                    <button class="mode-btn" style="padding: 4px 10px; font-size: 0.75rem;" onclick="microStep(0, -0.25, 0)">&rarr; R</button>
+                    <button class="mode-btn" style="padding: 4px 10px; font-size: 0.75rem;" onclick="microStep(0, 0.25, 0)">&rarr; R</button>
                 </div>
             </div>
 
@@ -469,10 +461,10 @@
             </button>
         </div>
 
-        <!-- Card 2: Hardware S3 Controller Telemetry & 2D Gimbal Servos -->
+        <!-- Card 2: Hardware S3 Controller & Sensor Bus Architecture -->
         <div class="card" id="card-hardware-controls">
             <div class="card-title" style="display: flex; justify-content: space-between; align-items: center;">
-                <span>Hardware Controller & 2D Gimbal</span>
+                <span>Hardware Controller & Sensor Bus</span>
                 <span id="host-remote-mode-pill" class="badge" style="background: rgba(16, 185, 129, 0.2); color: #10b981; border: 1px solid #10b981; font-size: 0.72rem; padding: 2px 8px; font-weight: bold; border-radius: 4px;">S3: DRIVE MODE</span>
             </div>
 
@@ -484,7 +476,7 @@
                 </div>
                 <div>
                     <div style="color: #64748b; font-size: 0.65rem;">ROTARY ENCODER</div>
-                    <div style="color: #38bdf8; font-weight: bold;">MOUSE SCROLL</div>
+                    <div style="color: #38bdf8; font-weight: bold;">SPEED / MODE</div>
                 </div>
                 <div>
                     <div style="color: #64748b; font-size: 0.65rem;">SWITCH / PTT</div>
@@ -492,24 +484,15 @@
                 </div>
             </div>
 
-            <!-- Interactive 2D Gimbal Touch Canvas & Jog Controls -->
-            <div style="display: flex; gap: 12px; align-items: center; justify-content: space-between;">
-                <div style="position: relative; width: 130px; height: 110px; background: rgba(10, 15, 29, 0.9); border: 1px solid rgba(56, 189, 248, 0.35); border-radius: 8px; overflow: hidden;">
-                    <canvas id="gimbal-2d-canvas" width="130" height="110" style="width: 100%; height: 100%; cursor: crosshair;"></canvas>
-                </div>
-                <div style="flex: 1; display: flex; flex-direction: column; gap: 6px;">
-                    <div style="display: flex; justify-content: space-between; font-family: monospace; font-size: 0.75rem;">
-                        <span style="color: #64748b;">Pan / Tilt:</span>
-                        <span id="gimbal-pos-readout" style="color: #38bdf8; font-weight: bold;">1500 us / 1500 us</span>
-                    </div>
-                    <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px;">
-                        <button class="mode-btn" style="padding: 4px;" onclick="setGimbalPreset(1500, 1500)">Center</button>
-                        <button class="mode-btn" style="padding: 4px;" onclick="setGimbalPreset(1500, 1250)">Horizon</button>
-                        <button class="mode-btn" style="padding: 4px;" onclick="setGimbalPreset(1500, 1800)">Ground</button>
-                        <button class="mode-btn" style="padding: 4px;" onclick="setGimbalPreset(1150, 1500)">Look L</button>
-                        <button class="mode-btn" style="padding: 4px;" onclick="setGimbalPreset(1850, 1500)">Look R</button>
-                        <button class="mode-btn" style="padding: 4px; background: rgba(239, 68, 68, 0.2); border-color: #ef4444; color: #fca5a5;" onclick="triggerEStop()">E-STOP</button>
-                    </div>
+            <div style="background: rgba(10, 15, 29, 0.85); border: 1px solid var(--border); border-radius: 8px; padding: 10px; font-family: monospace; font-size: 0.72rem; display: flex; flex-direction: column; gap: 6px;">
+                <div style="display: flex; justify-content: space-between;"><span style="color: #94a3b8;">MCU / Bridge</span><span style="color: #e2e8f0; font-weight: bold;">Pico RP2040 &harr; ESP32-C3 (UART0 921.6k)</span></div>
+                <div style="display: flex; justify-content: space-between;"><span style="color: #94a3b8;">TCA9548A CH0..3</span><span style="color: #10b981;">4&times; VL53L0X (L, R, RL, RR)</span></div>
+                <div style="display: flex; justify-content: space-between;"><span style="color: #94a3b8;">TCA9548A CH4</span><span style="color: #38bdf8;">1&times; VL53L5CX 8&times;8 Mast (0&deg; FWD)</span></div>
+                <div style="display: flex; justify-content: space-between;"><span style="color: #94a3b8;">TCA9548A CH5</span><span style="color: #f59e0b;">MPU6050 (0x68) + Mag (Combined)</span></div>
+                <div style="display: flex; gap: 6px; margin-top: 4px;">
+                    <button class="mode-btn" style="flex: 1; padding: 6px;" onclick="if(ws&&ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify({type:'heading_reset'}))">Zero Heading</button>
+                    <button class="mode-btn" style="flex: 1; padding: 6px;" onclick="if(ws&&ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify({type:'calib',cmd:2}))">Calib Gyro</button>
+                    <button class="mode-btn" style="flex: 1; padding: 6px; background: rgba(239, 68, 68, 0.2); border-color: #ef4444; color: #fca5a5;" onclick="triggerEStop()">E-STOP</button>
                 </div>
             </div>
         </div>
@@ -527,8 +510,8 @@
                     <div class="stat-label">Fused Yaw / Mag</div>
                 </div>
                 <div class="stat-box">
-                    <div class="stat-value" id="val-range">FL:-- FR:-- RL:-- RR:-- | L:-- R:--</div>
-                    <div class="stat-label">Range Sensors (5x ToF + 2x US)</div>
+                    <div class="stat-value" id="val-range">L:-- R:-- RL:-- RR:--cm</div>
+                    <div class="stat-label">4x VL53L0X Perimeter ToF</div>
                 </div>
                 <div class="stat-box">
                     <div class="stat-value" id="val-motors">0, 0, 0, 0</div>
@@ -539,110 +522,15 @@
                     <div class="stat-label">Voice DOA Azimuth</div>
                 </div>
                 <div class="stat-box">
-                    <div class="stat-value" id="val-radar" style="color: #f59e0b;">CLEAR</div>
-                    <div class="stat-label">HLK-LD2402 Radar</div>
+                    <div class="stat-value" id="val-tof8" style="color: #10b981;">FWD:--cm</div>
+                    <div class="stat-label">8×8 VL53L5CX Mast ToF</div>
                 </div>
             </div>
             <!-- Dual Needle Heading Compass Dial -->
             <canvas id="compass-canvas"></canvas>
         </div>
 
-        <!-- Card 3.5: Arducam IMX519 Pan-Tilt Feed & Link HUD -->
-        <div class="card" id="card-pi-cam">
-            <div class="card-title" style="display: flex; justify-content: space-between; align-items: center; cursor: pointer;" onclick="togglePiCamCard()">
-                <div style="display: flex; align-items: center; gap: 8px;">
-                    <span id="picam-status-dot" style="display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #ef4444; box-shadow: 0 0 8px #ef4444;"></span>
-                    <span>Arducam IMX519 Pan-Tilt Feed & Link</span>
-                </div>
-                <div style="display: flex; align-items: center; gap: 8px;">
-                    <select id="cam-res-select" onclick="event.stopPropagation()" onchange="changeCamResolution(this.value)" style="background: rgba(15,23,42,0.9); color: #38bdf8; border: 1px solid #334155; border-radius: 4px; padding: 2px 6px; font-size: 0.70rem; outline: none; cursor: pointer;">
-                        <option value="640x480">640x480 (VGA 60FPS)</option>
-                        <option value="1280x720" selected>1280x720 (720p HD)</option>
-                        <option value="1920x1080">1920x1080 (1080p FHD)</option>
-                        <option value="2328x1748">2328x1748 (16MP Native)</option>
-                    </select>
-                    <span id="picam-badge" class="badge offline" style="font-size: 0.7rem; padding: 2px 8px;">OFFLINE</span>
-                    <button id="picam-fs-btn" title="Toggle Fullscreen FPV" onclick="togglePiCamFullscreen(event)" style="background: none; border: none; color: var(--text-dim); font-size: 0.85rem; cursor: pointer; padding: 2px 4px;">⛶</button>
-                    <button id="picam-collapse-btn" style="background: none; border: none; color: var(--text-dim); font-size: 0.85rem; cursor: pointer;">▼</button>
-                </div>
-            </div>
-            <div id="picam-body" style="display: flex; flex-direction: column; gap: 10px;">
-                <!-- Stream container -->
-                <div style="position: relative; width: 100%; height: 240px; background: #070a13; border-radius: 8px; overflow: hidden; border: 1px solid var(--border); display: flex; align-items: center; justify-content: center;">
-                    <img id="picam-stream-img" alt="Pi Camera Feed" style="width: 100%; height: 100%; object-fit: contain; display: block;" onerror="handlePiCamError(this)">
-                    <div id="picam-placeholder" style="position: absolute; inset: 0; display: none; flex-direction: column; align-items: center; justify-content: center; background: rgba(11,15,25,0.95); color: #94a3b8; font-size: 0.8rem; gap: 6px;">
-                        <span style="font-size: 1.5rem;">📷</span>
-                        <span>Optical Feed Disconnected</span>
-                        <span style="font-size: 0.7rem; color: #64748b;">Waiting for Pi 3B+ Camera Feed...</span>
-                    </div>
-                    <!-- Live Video Overlay Badges -->
-                    <div style="position: absolute; top: 8px; left: 8px; display: flex; gap: 6px; z-index: 2;">
-                        <span id="picam-fps-badge" style="background: rgba(15,23,42,0.85); border: 1px solid #334155; padding: 2px 6px; border-radius: 4px; font-size: 0.68rem; color: #38bdf8; font-family: monospace;">0.0 FPS</span>
-                        <span id="picam-temp-badge" style="background: rgba(15,23,42,0.85); border: 1px solid #334155; padding: 2px 6px; border-radius: 4px; font-size: 0.68rem; color: #f59e0b; font-family: monospace;">-- °C</span>
-                    </div>
-                </div>
-
-                <!-- 3-Sector Visual Clearance Bars -->
-                <div style="background: rgba(15,23,42,0.6); padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border);">
-                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-                        <div style="display: flex; align-items: center; gap: 6px;">
-                            <span style="font-size: 0.72rem; color: var(--text-dim); font-weight: 600; text-transform: uppercase;">Visual Clearance Sectors</span>
-                            <span class="badge" style="background: rgba(56, 189, 248, 0.2); color: #38bdf8; border: 1px solid #38bdf8; font-size: 0.62rem; padding: 1px 5px; border-radius: 4px;">MOUNT: FRONT (0°)</span>
-                        </div>
-                        <span id="picam-heading-sugg" style="font-size: 0.72rem; color: #38bdf8; font-family: monospace;">Clear: 0.0°</span>
-                    </div>
-                    <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px;">
-                        <div>
-                            <div style="display: flex; justify-content: space-between; font-size: 0.7rem; margin-bottom: 2px;">
-                                <span style="color: #94a3b8;">L (+16° L)</span>
-                                <span id="picam-bar-l-val" style="color: #38bdf8; font-family: monospace;">2000mm</span>
-                            </div>
-                            <div style="background: #1e293b; height: 6px; border-radius: 3px; overflow: hidden;">
-                                <div id="picam-bar-l" style="width: 100%; height: 100%; background: #10b981; transition: width 0.15s, background-color 0.15s;"></div>
-                            </div>
-                        </div>
-                        <div>
-                            <div style="display: flex; justify-content: space-between; font-size: 0.7rem; margin-bottom: 2px;">
-                                <span style="color: #94a3b8;">C (0° FWD)</span>
-                                <span id="picam-bar-f-val" style="color: #38bdf8; font-family: monospace;">2000mm</span>
-                            </div>
-                            <div style="background: #1e293b; height: 6px; border-radius: 3px; overflow: hidden;">
-                                <div id="picam-bar-f" style="width: 100%; height: 100%; background: #10b981; transition: width 0.15s, background-color 0.15s;"></div>
-                            </div>
-                        </div>
-                        <div>
-                            <div style="display: flex; justify-content: space-between; font-size: 0.7rem; margin-bottom: 2px;">
-                                <span style="color: #94a3b8;">R (-16° R)</span>
-                                <span id="picam-bar-r-val" style="color: #38bdf8; font-family: monospace;">2000mm</span>
-                            </div>
-                            <div style="background: #1e293b; height: 6px; border-radius: 3px; overflow: hidden;">
-                                <div id="picam-bar-r" style="width: 100%; height: 100%; background: #10b981; transition: width 0.15s, background-color 0.15s;"></div>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-
-                <!-- Hardware Badges & UART counters -->
-                <div style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; text-align: center;">
-                    <div style="background: rgba(15,23,42,0.6); padding: 5px; border-radius: 6px; border: 1px solid var(--border);">
-                        <div style="font-size: 0.65rem; color: var(--text-dim); text-transform: uppercase;">CPU</div>
-                        <div id="picam-hw-cpu" style="font-size: 0.75rem; color: #f3f4f6; font-family: monospace; font-weight: 600;">--%</div>
-                    </div>
-                    <div style="background: rgba(15,23,42,0.6); padding: 5px; border-radius: 6px; border: 1px solid var(--border);">
-                        <div style="font-size: 0.65rem; color: var(--text-dim); text-transform: uppercase;">RAM</div>
-                        <div id="picam-hw-ram" style="font-size: 0.75rem; color: #f3f4f6; font-family: monospace; font-weight: 600;">-- MB</div>
-                    </div>
-                    <div style="background: rgba(15,23,42,0.6); padding: 5px; border-radius: 6px; border: 1px solid var(--border);">
-                        <div style="font-size: 0.65rem; color: var(--text-dim); text-transform: uppercase;">UART TX</div>
-                        <div id="picam-hw-tx" style="font-size: 0.75rem; color: #38bdf8; font-family: monospace; font-weight: 600;">0</div>
-                    </div>
-                    <div style="background: rgba(15,23,42,0.6); padding: 5px; border-radius: 6px; border: 1px solid var(--border);">
-                        <div style="font-size: 0.65rem; color: var(--text-dim); text-transform: uppercase;">UART RX</div>
-                        <div id="picam-hw-rx" style="font-size: 0.75rem; color: #10b981; font-family: monospace; font-weight: 600;">0</div>
-                    </div>
-                </div>
-            </div>
-        </div>
+        <!-- Pi 3B+ / Arducam removed: no camera, no servos -->
 
         <!-- Card 3D: Live 3D Rover Digital Twin & Arena Simulator -->
         <div class="card" style="grid-column: 1 / -1;">
@@ -715,35 +603,6 @@
     </main>
     </section>
   </div>
-
-    <!-- Fullscreen FPV Modal with Autonomous State HUD -->
-    <div id="fpv-modal" style="display: none; position: fixed; inset: 0; z-index: 9999; background: #000; flex-direction: column; align-items: center; justify-content: center;">
-        <div id="fpv-hud-overlay" style="position: absolute; top: 16px; left: 16px; z-index: 10000; display: flex; flex-direction: column; gap: 8px; pointer-events: none;">
-            <div style="display: flex; align-items: center; gap: 10px; background: rgba(15, 23, 42, 0.85); backdrop-filter: blur(8px); padding: 6px 14px; border-radius: 8px; border: 1px solid #334155;">
-                <span style="font-size: 0.75rem; font-weight: bold; color: #94a3b8; letter-spacing: 1px;">AUTONAV:</span>
-                <span id="fpv-autonav-badge" style="background: rgba(0, 255, 136, 0.2); color: #00ff88; border: 1px solid #00ff88; padding: 2px 8px; border-radius: 4px; font-size: 0.8rem; font-weight: bold;">CLEAR CRUISE</span>
-                <span id="fpv-autonav-desc" style="font-size: 0.75rem; color: #cbd5e1; font-family: monospace;">Full corridor clear cruise</span>
-                <span class="badge" style="background: rgba(56, 189, 248, 0.2); color: #38bdf8; border: 1px solid #38bdf8; font-size: 0.7rem; padding: 2px 8px; border-radius: 4px; font-weight: bold;">MOUNT: FRONT (0°)</span>
-            </div>
-            <div style="display: flex; align-items: center; gap: 12px; background: rgba(15, 23, 42, 0.75); padding: 4px 12px; border-radius: 6px; border: 1px solid rgba(51, 65, 85, 0.5); font-family: monospace; font-size: 0.72rem; color: #94a3b8;">
-                <span id="fpv-sensors">Front: --cm | Rear: --cm</span>
-                <span id="fpv-hd">HD: --°</span>
-                <span id="fpv-keys" style="color: #38bdf8;">WASD / ↑↓←→ Drive | Space Stop | Esc Exit</span>
-            </div>
-        </div>
-        <!-- Chassis Centerline Reticle (Camera Mounted Front Center 0° => 50%) -->
-        <div id="fpv-reticle" style="position: absolute; inset: 0; pointer-events: none; z-index: 9999;">
-            <!-- True Chassis Forward Centerline & Optical Axis -->
-            <div style="position: absolute; left: 50%; top: 12%; bottom: 12%; width: 2px; border-left: 2px dashed rgba(0, 255, 136, 0.75); transform: translateX(-50%);"></div>
-            <div style="position: absolute; left: 50%; top: 8%; transform: translateX(-50%); background: rgba(15,23,42,0.85); border: 1px solid #00ff88; color: #00ff88; font-size: 0.68rem; font-family: monospace; font-weight: bold; padding: 2px 6px; border-radius: 4px; white-space: nowrap;">▲ CHASSIS NOSE (0° FWD)</div>
-            <div style="position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: 24px; height: 24px; border: 2px solid rgba(0, 255, 136, 0.85); border-radius: 50%;">
-                <div style="position: absolute; left: 50%; top: -6px; bottom: -6px; width: 2px; background: #00ff88; transform: translateX(-50%);"></div>
-                <div style="position: absolute; top: 50%; left: -6px; right: -6px; height: 2px; background: #00ff88; transform: translateY(-50%);"></div>
-            </div>
-        </div>
-        <button onclick="togglePiCamFullscreen(event)" style="position: absolute; top: 16px; right: 16px; z-index: 10000; background: rgba(15,23,42,0.85); border: 1px solid #334155; color: #fff; padding: 6px 14px; border-radius: 6px; cursor: pointer; font-size: 0.85rem; font-weight: 500;">✕ Close FPV (Esc)</button>
-        <img id="fpv-stream-img" src="" alt="Fullscreen FPV Stream" style="width: 100%; height: 100%; object-fit: contain; display: block;" onerror="handlePiCamError(this)">
-    </div>
 
   <script src="/static/fleet_config.js"></script>
   <script src="/static/app.js"></script>

@@ -29,7 +29,8 @@ enum RoverMsgType : uint8_t {
   MSG_PING        = 0x05,
   MSG_ACK         = 0x06,
   MSG_CONFIG      = 0x07,  // Motor config & tuning parameters
-  MSG_RAW_PWM     = 0x08   // Direct per-motor speed (-100..100)
+  MSG_RAW_PWM     = 0x08,  // Direct per-motor speed (-100..100)
+  MSG_TOF8        = 0x09   // Encapsulates Tof8ColPkt (8x8 column mins + active mode)
 };
 
 // Legacy packet types inside RoverPkt
@@ -42,7 +43,8 @@ enum PktType : uint8_t {
   PKT_ROTATE        = 6,
   PKT_HEADING_RESET = 7,
   PKT_TELEM         = 8,
-  PKT_CALIB         = 9
+  PKT_CALIB         = 9,
+  PKT_TELEM_EXT     = 10
 };
 
 // Drive modes
@@ -60,7 +62,7 @@ enum DriveMode : uint8_t {
   MODE_COUNT        = 10
 };
 
-// Autonomous Navigation States (12 States)
+// Autonomous Navigation States (16 States: 0..11 Tank/BioNav, 12..15 Holonomic Escape)
 enum AutoNavState : uint8_t {
   AUTO_CRUISE_CLEAR      = 0,
   AUTO_THINKING_SCAN     = 1,
@@ -73,7 +75,11 @@ enum AutoNavState : uint8_t {
   AUTO_SCURVE_ESCAPE     = 8,
   AUTO_COMPASS_PIVOT     = 9,
   AUTO_WALL_FOLLOW       = 10,
-  AUTO_IMPACT_REFLEX     = 11
+  AUTO_IMPACT_REFLEX     = 11,
+  AUTO_HOLO_STRAFE       = 12,
+  AUTO_HOLO_DIAG         = 13,
+  AUTO_HOLO_ORBIT        = 14,
+  AUTO_HOLO_SHIMMY       = 15
 };
 
 // Mode / Telemetry Flags
@@ -82,6 +88,9 @@ enum AutoNavState : uint8_t {
 #define FLAG_AUTO       0x04
 #define FLAG_CRASH_OFF  0x08
 #define FLAG_IMPACT     0x10
+#define FLAG_RP_ALIVE   0x20
+#define FLAG_C3_BRIDGE  0x40
+#define FLAG_TOF8_OK    0x80
 
 // Impact Directions
 enum ImpactDir : uint8_t {
@@ -161,6 +170,28 @@ typedef struct __attribute__((packed)) {
   uint16_t accel;        // Acceleration step * 10 (e.g. 250 for 25.0)
   uint16_t spin_ms;      // 360 spin duration in ms (default 1400)
 } ConfigPkt;
+
+// 8x8 VL53L5CX Column Minimums & Active RP2040 Mode (20 bytes)
+typedef struct __attribute__((packed)) {
+  uint16_t col_min_mm[8];
+  uint8_t  tof8_ok;
+  uint8_t  mode;
+  uint16_t seq;
+} Tof8ColPkt;
+
+// Extended Mecanum Telemetry Packet over ESP-NOW / S3 Bridge (38 bytes)
+typedef struct __attribute__((packed)) {
+  uint8_t  magic;        // 0xA7
+  uint8_t  type;         // PKT_TELEM_EXT (10)
+  uint16_t usMm[2];      // [0]=Left VL53L0X CH0, [1]=Right VL53L0X CH1
+  uint16_t tofMm[5];     // [0]=FL, [1]=FR, [2]=RL CH2, [3]=RR CH3, [4]=8x8 MinFront CH4
+  uint16_t colMin[8];    // 8x8 VL53L5CX column minimums
+  uint8_t  mode;         // Active DriveMode reported by RP2040
+  uint8_t  autoState;    // Active AutoNavState
+  uint8_t  flags;        // FLAG_RP_ALIVE | FLAG_C3_BRIDGE | FLAG_TOF8_OK | FLAG_CRASH_OFF | FLAG_IMPACT
+  uint8_t  reserved;
+  uint16_t seq;
+} MecanumExtPkt;
 
 // --- CRC16-CCITT (poly 0x1021, init 0xFFFF, no reflection, no final XOR) ---
 static inline uint16_t rover_crc16(const uint8_t *data, size_t len, uint16_t init) {

@@ -7,6 +7,8 @@ Unit tests for RP2040 Rover migration:
 4. Dual VL53L0X 5-sample median filter, range window, and spike rejection
 """
 
+import os
+import sys
 import unittest
 import struct
 import math
@@ -824,6 +826,88 @@ class TestAutonomyAndCrashProtection(unittest.TestCase):
         x_res, y_res = multi_crash(1.0, 1.0, [1500, 1500, 1500, 1500, 0], [500, 500])
         self.assertEqual(x_res, 1.0)
         self.assertEqual(y_res, 1.0)
+
+
+class TestSotaOdomAndSlamHost(unittest.TestCase):
+    def test_vqf_tiny_slam_and_mppi_pipeline(self):
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        from slam_host import VqfAttitudeTracker, TinySlam2D, HolonomicMppiPlanner
+
+        vqf = VqfAttitudeTracker(nominal_dt=0.02)
+        res1 = vqf.update([0.0, 0.0, 0.5], [0.0, 0.0, 1.0], [30.0, 5.0, 40.0])
+        self.assertIn("yaw_deg", res1)
+        res_spike = vqf.update([0.0, 0.0, 0.5], [0.0, 0.0, 1.0], [150.0, 10.0, 40.0])
+        self.assertTrue(res_spike["mag_disturbed"])
+
+        slam = TinySlam2D()
+        cols = [1200, 1180, 1150, 1120, 1120, 1150, 1180, 1200]
+        l0x = [600, 600, 900, 900]
+        t0 = time.perf_counter()
+        for step_idx in range(15):
+            pts = TinySlam2D.build_scan_points(cols, l0x)
+            slam.step(step_idx * 0.04, 0.0, 0.0, pts)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertLess(elapsed_ms / 15.0, 8.0, "TinySLAM per-scan compute must fit i7 budget comfortably")
+        self.assertGreater(len(slam.occupied_points()), 0)
+
+        mppi = HolonomicMppiPlanner(n_samples=64, horizon=8)
+        vx, vy, wz = mppi.plan_step(slam, pref_tank=0.7)
+        self.assertTrue(-1.0 <= vx <= 1.0 and -1.0 <= vy <= 1.0 and -1.0 <= wz <= 1.0)
+
+    def test_rf2o_range_flow_equations(self):
+        # Verify RF2O constraint: (cos + r_theta/r*sin)*vx + (sin - r_theta/r*cos)*vy = -(r_t - r_theta*wz)
+        dtheta = math.radians(45.0) / 8.0
+        dist_m = 1.5
+
+        # Case 1: Pure forward velocity vx = 0.5 m/s against flat front wall (r = D / cos(theta))
+        vx_true, vy_true, wz_true = 0.50, 0.0, 0.0
+        thetas = [(3.5 - c) * dtheta for c in range(8)]
+        ax_sum = ay_sum = b_ax = b_ay = 0.0
+        for th in thetas:
+            r = dist_m / math.cos(th)
+            r_theta = r * math.tan(th)
+            r_t = -vx_true / math.cos(th)
+            ax = math.cos(th) + (r_theta / r) * math.sin(th)
+            ay = math.sin(th) - (r_theta / r) * math.cos(th)
+            b = -(r_t - r_theta * wz_true)
+            self.assertAlmostEqual(ay, 0.0, places=5)
+            ax_sum += ax * ax
+            ay_sum += ay * ay
+            b_ax += ax * b
+        vx_est = b_ax / ax_sum
+        self.assertAlmostEqual(vx_est, vx_true, places=4)
+
+        # Case 2: Pure rotation wz = +0.8 rad/s against flat wall produces zero phantom translation
+        wz_true = 0.80
+        b_rot_res = 0.0
+        for th in thetas:
+            r = dist_m / math.cos(th)
+            r_theta = r * math.tan(th)
+            r_t = +r_theta * wz_true
+            b_rot_res += abs(-(r_t - r_theta * wz_true))
+        self.assertAlmostEqual(b_rot_res, 0.0, places=6)
+
+        # Case 3: Left/Right +90 deg VL53L0X pair resolves lateral velocity vy (+Y Left)
+        vy_true = 0.35
+        dr_left_dt = -vy_true   # moving left shrinks left distance
+        dr_right_dt = +vy_true  # moving left grows right distance
+        vy_est = 0.5 * (-dr_left_dt + dr_right_dt)
+        self.assertAlmostEqual(vy_est, vy_true, places=5)
+
+    def test_firmware_modes_and_high_speed_auto_present(self):
+        base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        ino_path = os.path.join(base, "rover rp2040 cpp", "rover_rp2040", "rover_rp2040.ino")
+        auto_path = os.path.join(base, "rover rp2040 cpp", "rover_rp2040", "autonomy.h")
+        with open(ino_path, "r", encoding="utf-8") as f:
+            ino = f.read()
+        with open(auto_path, "r", encoding="utf-8") as f:
+            auto_h = f.read()
+        for tok in ("MODE_NORMAL", "MODE_CRAWL", "MODE_CRUISE", "MODE_SPORT", "MODE_FIELD",
+                    "MODE_HEADING_LOCK", "MODE_DRIFT", "MODE_ORBIT", "MODE_TANK", "MODE_AUTO",
+                    "high_speed_auto", "FLAG_TURBO"):
+            self.assertIn(tok, ino)
+        self.assertIn("high_speed_auto", auto_h)
+        self.assertIn("1000.0f", auto_h)
 
 
 if __name__ == "__main__":

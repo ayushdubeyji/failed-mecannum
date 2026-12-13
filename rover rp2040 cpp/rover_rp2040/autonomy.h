@@ -3,144 +3,54 @@
 #include <math.h>
 #include "rover_link.h"
 #include "pins.h"
+#include "tof_projection_mecanum.h"
+#include "local_map_2d.h"
+#include "bio_nav_mecanum.h"
 
 // ==============================================================================
-// 12-State Autonomous Navigation Engine & Crash Protection
+// Hybrid Mecanum Autonomy Engine
+//  - Default (~70%+): 2WD BioNav tank cruise (x=0, S-curve FTG + LocalMap2D)
+//  - When Trapped / Stalled: Holonomic Mecanum Escapes (Strafe/Diag/Orbit/Shimmy)
 // ==============================================================================
-
 class RoverAutonomy {
 public:
   AutoNavState autoState = AUTO_CRUISE_CLEAR;
   uint32_t autoStateStart = 0;
   uint32_t autoStateUntil = 0;
   float autoTargetHeading = 0.0f;
-  int autoEscapeDir = 1;
-  bool autoPhaseSwitched = false;
+  int autoEscapeDir = 1;       // +1 Left (-x in Mecanum) / -1 Right (+x in Mecanum)
+  float panLookDeg = 0.0f;     // Suggests GP4 servo look angle [-18..+18 deg]
 
-  // 12-Sector Polar Obstacle Histogram (each sector = 30 deg, -180 to +180)
-  float polarHist[12] = {0};
+  LocalMap2D localMap;
+  BioNavMecanum::State bioNav;
+  BioNavMecanum::MecanumStuckMonitor stuckMon;
 
-  // Breadcrumb Path Trail for Anti-Oscillation & Escapes
-  struct PathNode { float x; float y; };
-  PathNode pathHist[64] = {};
-  uint8_t pathHistHead = 0;
-  uint8_t pathHistCount = 0;
-  uint32_t lastPathRecordMs = 0;
-
-  // Stuck & Trap Detection
-  uint32_t escapeTurnTimes[3] = {0, 0, 0};
-  uint8_t escapeTurnIdx = 0;
-  uint32_t lastProgressCheckTime = 0;
-  float checkOdomX = 0.0f;
-  float checkOdomY = 0.0f;
-  uint32_t stallStartMs = 0;
-  uint16_t prevDF = 0;
-  uint16_t prevDR = 0;
-
-  RoverAutonomy() {
-    for (int i = 0; i < 12; i++) polarHist[i] = 0.0f;
-  }
+  uint32_t lastEscapeMs = 0;
+  uint8_t escapeRepeatCount = 0;
+  uint32_t cleanDriveSinceMs = 0;
+  uint32_t stallCooldownUntilMs = 0;
+  uint32_t lastMapDecayMs = 0;
+  float orbitStartYawRad = 0.0f;
+  float holoLockYawRad = 0.0f;
+  bool holoDiagForward = false;
 
   static inline float wrapDeg(float a) {
-    while (a > 180.0f) a -= 360.0f;
-    while (a < -180.0f) a += 360.0f;
-    return a;
+    if (!isfinite(a)) return 0.0f;
+    a = fmodf(a + 180.0f, 360.0f);
+    if (a < 0.0f) a += 360.0f;
+    return a - 180.0f;
   }
 
-  // Update polar obstacle histogram from dual ToF (Front 0 deg, Rear 180 deg)
-  void updateSensoryFusion(uint16_t dF, uint16_t dR, float heading, float odomX, float odomY, uint32_t now_ms) {
-    // 1. Exponential decay of existing polar histogram
-    for (int i = 0; i < 12; i++) {
-      polarHist[i] *= 0.985f;
-    }
-
-    // 2. Project Front ToF hit into body/world frame (0 deg body offset, +11cm fwd)
-    if (dF >= 25 && dF <= 2000) {
-      float dM = (float)dF / 1000.0f;
-      float hitAng = wrapDeg(heading + 0.0f);
-      int s = (int)floorf((hitAng + 180.0f) / 30.0f) % 12;
-      if (s < 0) s += 12;
-      float weight = constrain(1.0f / (dM + 0.1f), 0.5f, 10.0f);
-      polarHist[s] += weight;
-    }
-
-    // 3. Project Rear ToF hit into body/world frame (180 deg body offset, -10cm rear)
-    if (dR >= 25 && dR <= 2000) {
-      float dM = (float)dR / 1000.0f;
-      float hitAng = wrapDeg(heading + 180.0f);
-      int s = (int)floorf((hitAng + 180.0f) / 30.0f) % 12;
-      if (s < 0) s += 12;
-      float weight = constrain(1.0f / (dM + 0.1f), 0.5f, 10.0f);
-      polarHist[s] += weight;
-    }
-
-    // 4. Update breadcrumb path history every 250 ms if moved > 5 cm
-    if (now_ms - lastPathRecordMs >= 250) {
-      lastPathRecordMs = now_ms;
-      if (pathHistCount == 0) {
-        pathHist[pathHistHead] = { odomX, odomY };
-        pathHistHead = (pathHistHead + 1) % 64;
-        pathHistCount++;
-      } else {
-        int prev = (pathHistHead - 1 + 64) % 64;
-        float dx = odomX - pathHist[prev].x;
-        float dy = odomY - pathHist[prev].y;
-        if (sqrtf(dx * dx + dy * dy) >= 5.0f) {
-          pathHist[pathHistHead] = { odomX, odomY };
-          pathHistHead = (pathHistHead + 1) % 64;
-          if (pathHistCount < 64) pathHistCount++;
-        }
-      }
-    }
-  }
-
-  // Multi-sensor crash protection: 5x ToF (FL, FR, RL, RR, Pan-Tilt) + 2x Ultrasonic (Left, Right)
+  // Updated Multi-Sensor Crash Protection (8x8 + 4x VL53L0X + IMU Impact)
   void applyCrashProtection(float &x, float &y, float &z, float cur_spd,
-                            const uint16_t *tofMm, const uint16_t *usMm,
+                            uint16_t minFrontMm, uint16_t sideLeftMm, uint16_t sideRightMm,
+                            uint16_t rlMm, uint16_t rrMm,
                             uint8_t impactDir, uint32_t impactUntil, uint32_t now_ms) {
-    if (!tofMm) return;
-
-    // Resolve Front Obstacle (closest of FL, FR, and forward-facing PT)
-    uint16_t fl = tofMm[0];
-    uint16_t fr = tofMm[1];
-    uint16_t pt = (tofMm[4] >= 30 && tofMm[4] <= 2000) ? tofMm[4] : 0;
-    uint16_t dF = 0;
-    if (fl > 0 && fr > 0) dF = (fl < fr) ? fl : fr;
-    else dF = (fl > 0) ? fl : fr;
-    if (pt > 0 && (dF == 0 || pt < dF)) dF = pt;
-
-    // Resolve Rear Obstacle (closest of RL and RR, mounted at 45 deg from rear axis)
-    uint16_t rl = tofMm[2];
-    uint16_t rr = tofMm[3];
-    uint16_t dR = 0;
-    if (rl > 0 && rr > 0) dR = (rl < rr) ? rl : rr;
-    else dR = (rl > 0) ? rl : rr;
-
-    // Apply longitudinal crash protection
-    applyCrashProtection(x, y, z, cur_spd, dF, dR, impactDir, impactUntil, now_ms);
-
-    // Lateral strafe crash protection using 2x Ultrasonic sensors
-    if (usMm) {
-      uint16_t uL = usMm[0]; // Left Ultrasonic (90 deg left)
-      uint16_t uR = usMm[1]; // Right Ultrasonic (90 deg right)
-      // Strafe left protection (< 140 mm hard stop, cushion up to 350 mm)
-      if (x < 0.0f && uL >= 30) {
-        if (uL <= 140) x = 0.0f;
-        else if (uL < 350) x *= constrain((float)(uL - 140) / (350.0f - 140.0f), 0.0f, 1.0f);
-      }
-      // Strafe right protection (< 140 mm hard stop, cushion up to 350 mm)
-      if (x > 0.0f && uR >= 30) {
-        if (uR <= 140) x = 0.0f;
-        else if (uR < 350) x *= constrain((float)(uR - 140) / (350.0f - 140.0f), 0.0f, 1.0f);
-      }
-    }
-  }
-
-  // Velocity-scaled dual crash protection (Front & Rear)
-  void applyCrashProtection(float &x, float &y, float &z, float cur_spd,
-                            uint16_t dF, uint16_t dR, uint8_t impactDir,
-                            uint32_t impactUntil, uint32_t now_ms) {
-    // Physical collision reflex takes absolute priority
+    if (!isfinite(x)) x = 0.0f;
+    if (!isfinite(y)) y = 0.0f;
+    if (!isfinite(z)) z = 0.0f;
+    if (!isfinite(cur_spd)) cur_spd = 0.0f;
+    // 1. Physical IMU impact reflex overrides motion into obstacle
     if (now_ms < impactUntil && impactDir == IMPACT_FRONT && y > 0.0f) {
       y = -0.30f;
       return;
@@ -150,284 +60,406 @@ public:
       return;
     }
 
-    float v_fwd = fabsf(y) * (cur_spd / 100.0f);
-    float inertiaLeadMm = v_fwd * 70.0f * 1.4f;
+    const float v_scale = cur_spd / 100.0f;
+    const float v_fwd = fabsf(y) * v_scale;
+    const float inertiaLeadMm = v_fwd * 70.0f * 1.4f;
 
-    // Front Crash Protection: <180 mm hard emergency stop, warn up to 500 mm
-    float stopF = 180.0f + inertiaLeadMm * 0.5f;
-    float warnF = 500.0f;
-    if (y > 0.0f && dF > 0) {
-      if (dF <= stopF) {
-        y = 0.0f; // Hard crash stop
-      } else if (dF < warnF) {
-        float scale = constrain((float)(dF - stopF) / (warnF - stopF), 0.0f, 1.0f);
-        y *= scale;
+    // 2. Forward guard using 8x8 floor-filtered minFrontMm (0 deg)
+    const float stopF = 175.0f + inertiaLeadMm * 0.5f;
+    const float warnF = 480.0f;
+    if (y > 0.0f && minFrontMm >= 15u && minFrontMm < TofProjectionMecanum::TOF_INVALID_MM) {
+      if ((float)minFrontMm <= stopF) {
+        y = 0.0f;
+      } else if ((float)minFrontMm < warnF) {
+        y *= constrain(((float)minFrontMm - stopF) / fmaxf(1.0f, warnF - stopF), 0.0f, 1.0f);
       }
     }
 
-    // Rear Crash Protection: <180 mm hard emergency stop, warn up to 450 mm
-    float stopR = 180.0f + inertiaLeadMm * 0.5f;
-    float warnR = 450.0f;
-    if (y < 0.0f && dR > 0) {
-      if (dR <= stopR) {
-        y = 0.0f; // Hard crash stop in reverse
-      } else if (dR < warnR) {
-        float scale = constrain((float)(dR - stopR) / (warnR - stopR), 0.0f, 1.0f);
-        y *= scale;
+    // 3. Rear-diagonal guard using CH2 (RL +135) & CH3 (RR -135)
+    uint16_t dR = 0;
+    if (rlMm > 0 && rrMm > 0) dR = (rlMm < rrMm) ? rlMm : rrMm;
+    else dR = (rlMm > 0) ? rlMm : rrMm;
+    const float stopR = 165.0f + inertiaLeadMm * 0.4f;
+    const float warnR = 400.0f;
+    if (y < 0.0f && dR >= 20u) {
+      if ((float)dR <= stopR) {
+        y = 0.0f;
+      } else if ((float)dR < warnR) {
+        y *= constrain(((float)dR - stopR) / fmaxf(1.0f, warnR - stopR), 0.0f, 1.0f);
+      }
+    }
+
+    // 4. Lateral strafe guards using CH0 Left (+90) and CH1 Right (-90)
+    // Note: x < 0 is Left, x > 0 is Right
+    if (x < 0.0f && sideLeftMm >= 25u) {
+      if (sideLeftMm <= 145u) x = 0.0f;
+      else if (sideLeftMm < 340u) x *= constrain(((float)sideLeftMm - 145.0f) / 195.0f, 0.0f, 1.0f);
+    }
+    if (x > 0.0f && sideRightMm >= 25u) {
+      if (sideRightMm <= 145u) x = 0.0f;
+      else if (sideRightMm < 340u) x *= constrain(((float)sideRightMm - 145.0f) / 195.0f, 0.0f, 1.0f);
+    }
+  }
+
+  void runHybridAutonomous(float &out_x, float &out_y, float &out_z, float &out_spd,
+                           const uint16_t col_min_mm[8], const uint16_t tof8_mm[64], bool tof8_ok,
+                           uint16_t min_front_mm, uint16_t left_clear_mm, uint16_t right_clear_mm,
+                           uint16_t side_left_mm, uint16_t side_right_mm,
+                           uint16_t rl_mm, uint16_t rr_mm,
+                           bool imu_ok, float pitch_deg, float heading_deg, float gz_radps,
+                           float lin_acc_x, float lin_acc_y,
+                           float &odom_x_cm, float &odom_y_cm,
+                           uint8_t impactDir, uint32_t impactUntil,
+                           float last_applied_x, float last_applied_y, float last_applied_z,
+                           uint32_t now_ms, float dt_sec = 0.01f,
+                           bool high_speed_auto = false,
+                           float rf2o_slip = 0.0f, bool rf2o_locked = false) {
+    if (!isfinite(dt_sec) || dt_sec <= 0.0f) dt_sec = 0.01f;
+    if (!isfinite(pitch_deg)) pitch_deg = 0.0f;
+    if (!isfinite(heading_deg)) heading_deg = 0.0f;
+    if (!isfinite(gz_radps)) gz_radps = 0.0f;
+    if (!isfinite(lin_acc_x)) lin_acc_x = 0.0f;
+    if (!isfinite(lin_acc_y)) lin_acc_y = 0.0f;
+    if (!isfinite(odom_x_cm)) odom_x_cm = 0.0f;
+    if (!isfinite(odom_y_cm)) odom_y_cm = 0.0f;
+    if (!isfinite(rf2o_slip)) rf2o_slip = 0.0f;
+    const float odom_x_m = odom_x_cm * 0.01f;
+    const float odom_y_m = odom_y_cm * 0.01f;
+    const float yaw_rad = heading_deg * BioNavMecanum::DEG2RAD_F;
+
+    // Update 48x48 LocalMap2D with 8x8 mast + 4x perimeter VL53L0X
+    localMap.updateFromMecanumSensors(
+        odom_x_m, odom_y_m, yaw_rad, tof8_mm, tof8_ok, pitch_deg,
+        side_left_mm, (side_left_mm > 0), side_right_mm, (side_right_mm > 0),
+        rl_mm, (rl_mm > 0), rr_mm, (rr_mm > 0));
+    localMap.markVisited(odom_x_m, odom_y_m, 4u);
+    if (now_ms - lastMapDecayMs >= 2000u) {
+      lastMapDecayMs = now_ms;
+      localMap.decayVisited(1u);
+    }
+
+    // Priority 1: Physical collision impact reflex
+    if (now_ms < impactUntil && impactDir != IMPACT_NONE && autoState != AUTO_IMPACT_REFLEX) {
+      autoState = AUTO_IMPACT_REFLEX;
+      autoStateStart = now_ms;
+      autoStateUntil = now_ms + 500u;
+    }
+
+    // Check Stall / Slip / Wedge via MecanumStuckMonitor
+    bool rollback = false;
+    float ckpt_x = odom_x_m, ckpt_y = odom_y_m;
+    const bool stall_raw = stuckMon.update(
+        now_ms, dt_sec, imu_ok, lin_acc_x, lin_acc_y, gz_radps,
+        odom_x_m, odom_y_m, yaw_rad,
+        last_applied_x, last_applied_y, last_applied_z,
+        tof8_ok, col_min_mm, side_left_mm, side_right_mm, rl_mm, rr_mm,
+        rollback, ckpt_x, ckpt_y, rf2o_slip, rf2o_locked);
+    if (rollback) {
+      odom_x_cm = ckpt_x * 100.0f;
+      odom_y_cm = ckpt_y * 100.0f;
+      localMap.markVirtualHazardAhead(ckpt_x, ckpt_y, yaw_rad, 0.18f);
+    }
+
+    const bool cooldown_active = (now_ms < stallCooldownUntilMs);
+    const bool stall_tripped = stall_raw && !cooldown_active;
+
+    const uint16_t STOP_F = high_speed_auto ? 265u : 230u;
+    const uint16_t sl = (side_left_mm >= 25u) ? side_left_mm : 2000u;
+    const uint16_t sr = (side_right_mm >= 25u) ? side_right_mm : 2000u;
+    const uint16_t r_min = (rl_mm >= 25u && rr_mm >= 25u) ? min(rl_mm, rr_mm)
+                                                          : ((rl_mm >= 25u) ? rl_mm : ((rr_mm >= 25u) ? rr_mm : 2000u));
+    const bool front_blocked = (min_front_mm < STOP_F);
+    const bool rear_tight = (r_min < 260u);
+    const bool sides_tight = (sl < 340u && sr < 340u);
+
+    const bool in_tank_cruise =
+        (autoState == AUTO_CRUISE_CLEAR || autoState == AUTO_THINKING_SCAN ||
+         autoState == AUTO_VEER_LEFT || autoState == AUTO_VEER_RIGHT ||
+         autoState == AUTO_CAUTIOUS_CREEP || autoState == AUTO_WALL_FOLLOW);
+
+    // Track repeated interruptions inside 7.5s window to escalate to crazy holonomic unstick
+    if (in_tank_cruise && (front_blocked || stall_tripped)) {
+      if (lastEscapeMs != 0 && (now_ms - lastEscapeMs) <= 7500u) {
+        if (escapeRepeatCount < 8) ++escapeRepeatCount;
+      } else {
+        escapeRepeatCount = 1;
+      }
+      lastEscapeMs = now_ms;
+      cleanDriveSinceMs = 0;
+
+      // Pick dominant escape direction (+1 = Left, -1 = Right)
+      const uint16_t left_score = sl + min(left_clear_mm, (uint16_t)1200u);
+      const uint16_t right_score = sr + min(right_clear_mm, (uint16_t)1200u);
+      autoEscapeDir = (left_score >= right_score) ? 1 : -1;
+
+      const CorridorScoreResult best = localMap.scoreBestCorridor(odom_x_m, odom_y_m, yaw_rad, 0.35f);
+      autoTargetHeading = best.found_clear
+                              ? (best.best_yaw_rad / BioNavMecanum::DEG2RAD_F)
+                              : wrapDeg(heading_deg + (float)autoEscapeDir * 115.0f);
+
+      // Escalation decision:
+      // 1) Completely trapped / stalled / boxed-in -> Deploy Holonomic Mecanum Super-Moves!
+      if (stall_tripped || escapeRepeatCount >= 2 || (rear_tight && (sl >= 360u || sr >= 360u)) || sides_tight) {
+        chooseHolonomicEscape(min_front_mm, sl, sr, rl_mm, rr_mm, yaw_rad, now_ms);
+      } else if (!rear_tight) {
+        // 2) Mild dead-end with rear open -> stay Tank-style (reverse + compass pivot)
+        autoState = AUTO_REVERSE_BACKTRACK;
+        autoStateStart = now_ms;
+        autoStateUntil = now_ms + 380u;
+      } else {
+        autoState = AUTO_COMPASS_PIVOT;
+        autoStateStart = now_ms;
+        autoStateUntil = now_ms + 900u;
+      }
+    }
+
+    // Reset repeat escalation counter after 2.5s of clean tank cruising
+    if (in_tank_cruise && !front_blocked && !stall_raw) {
+      if (cleanDriveSinceMs == 0) cleanDriveSinceMs = now_ms;
+      if (now_ms - cleanDriveSinceMs >= 2500u) escapeRepeatCount = 0;
+    }
+
+    // --- Execute Current State ---
+    switch (autoState) {
+      case AUTO_IMPACT_REFLEX: {
+        out_x = (impactDir == IMPACT_LEFT) ? 0.65f : ((impactDir == IMPACT_RIGHT) ? -0.65f : 0.0f);
+        out_y = (impactDir == IMPACT_REAR) ? 0.65f : -0.70f;
+        out_z = (impactDir == IMPACT_LEFT) ? -0.45f : 0.45f;
+        out_spd = max(out_spd, 65.0f);
+        panLookDeg = 0.0f;
+        if (now_ms >= autoStateUntil) {
+          chooseHolonomicEscape(min_front_mm, sl, sr, rl_mm, rr_mm, yaw_rad, now_ms);
+        }
+        break;
+      }
+
+      case AUTO_REVERSE_BACKTRACK: {
+        out_x = 0.0f;
+        out_y = -0.62f;
+        out_z = -0.18f * (float)autoEscapeDir;
+        panLookDeg = (float)autoEscapeDir * 12.0f;
+        const bool front_cleared = (now_ms - autoStateStart >= 220u) && (min_front_mm > 450u);
+        if (now_ms >= autoStateUntil || rear_tight || front_cleared || stall_tripped) {
+          if (stall_tripped) {
+            chooseHolonomicEscape(min_front_mm, sl, sr, rl_mm, rr_mm, yaw_rad, now_ms);
+          } else {
+            autoState = AUTO_COMPASS_PIVOT;
+            autoStateStart = now_ms;
+            autoStateUntil = now_ms + 950u;
+          }
+        }
+        break;
+      }
+
+      case AUTO_COMPASS_PIVOT: {
+        out_x = 0.0f;
+        out_y = 0.0f;
+        const float hErr = wrapDeg(autoTargetHeading - heading_deg);
+        out_z = constrain(hErr * 0.030f + 0.36f * (float)autoEscapeDir, -0.82f, 0.82f);
+        panLookDeg = constrain(hErr * 0.25f, -18.0f, 18.0f);
+        if ((fabsf(hErr) < 16.0f && min_front_mm > 340u) || now_ms >= autoStateUntil) {
+          resumeTankBioNav(now_ms);
+        } else if (stall_tripped) {
+          chooseHolonomicEscape(min_front_mm, sl, sr, rl_mm, rr_mm, yaw_rad, now_ms);
+        }
+        break;
+      }
+
+      // ---- CRAZY HOLONOMIC ESCAPE SUITE (12..15) ----
+      case AUTO_HOLO_STRAFE: {
+        // Pure orthogonal sidestep (x = -0.85 Left / +0.85 Right) while gyro holds heading!
+        const uint32_t elapsed = now_ms - autoStateStart;
+        const float yawErr = wrapDeg((holoLockYawRad / BioNavMecanum::DEG2RAD_F) - heading_deg);
+        out_x = -0.86f * (float)autoEscapeDir; // autoEscapeDir=+1 (Left) -> x < 0
+        out_y = 0.0f;
+        out_z = imu_ok ? constrain(yawErr * 0.025f, -0.30f, 0.30f) : 0.0f;
+        out_spd = max(out_spd, 68.0f);
+        panLookDeg = (float)autoEscapeDir * 16.0f;
+
+        const uint16_t targetSide = (autoEscapeDir > 0) ? sl : sr;
+        if ((elapsed >= 220u && min_front_mm > 480u) || targetSide < 180u || elapsed >= 780u) {
+          if (min_front_mm > 380u) resumeTankBioNav(now_ms);
+          else enterOrbitOrShimmy(min_front_mm, yaw_rad, now_ms);
+        } else if (stall_tripped) {
+          autoState = AUTO_HOLO_SHIMMY;
+          autoStateStart = now_ms;
+          autoStateUntil = now_ms + 1150u;
+        }
+        break;
+      }
+
+      case AUTO_HOLO_DIAG: {
+        // 45-deg Mecanum Diagonal Slice away from corner obstacle
+        const uint32_t elapsed = now_ms - autoStateStart;
+        out_x = -0.78f * (float)autoEscapeDir;
+        out_y = holoDiagForward ? 0.45f : -0.52f;
+        out_z = 0.0f;
+        out_spd = max(out_spd, 70.0f);
+        panLookDeg = (float)autoEscapeDir * 14.0f;
+
+        const uint16_t targetSide = (autoEscapeDir > 0) ? sl : sr;
+        if ((elapsed >= 240u && min_front_mm > 480u) || targetSide < 175u ||
+            (!holoDiagForward && r_min < 175u) || elapsed >= 750u) {
+          if (min_front_mm > 380u) resumeTankBioNav(now_ms);
+          else enterOrbitOrShimmy(min_front_mm, yaw_rad, now_ms);
+        }
+        break;
+      }
+
+      case AUTO_HOLO_ORBIT: {
+        // Nose-locked crabbing orbit around obstacle corner while sweeping 8x8 sensor!
+        const uint32_t elapsed = now_ms - autoStateStart;
+        out_x = -0.74f * (float)autoEscapeDir;
+        out_y = -0.14f;
+        out_z = -0.46f * (float)autoEscapeDir; // Counter-rotate nose toward gap
+        out_spd = max(out_spd, 68.0f);
+        panLookDeg = -(float)autoEscapeDir * 12.0f;
+
+        if ((elapsed >= 280u && min_front_mm > 560u) || elapsed >= 980u || stall_tripped) {
+          if (min_front_mm > 400u) resumeTankBioNav(now_ms);
+          else {
+            autoState = AUTO_HOLO_SHIMMY;
+            autoStateStart = now_ms;
+            autoStateUntil = now_ms + 1150u;
+          }
+        }
+        break;
+      }
+
+      case AUTO_HOLO_SHIMMY: {
+        // Last-resort shear shake (0..420ms) + high-torque screw spin (420..1200ms)
+        const uint32_t elapsed = now_ms - autoStateStart;
+        out_spd = max(out_spd, 78.0f);
+        panLookDeg = 0.0f;
+        if (elapsed < 420u) {
+          const float pulse = (((elapsed / 140u) & 1u) != 0u) ? 0.90f : -0.90f;
+          out_x = pulse;
+          out_y = rear_tight ? 0.25f : -0.38f;
+          out_z = -pulse * 0.22f;
+        } else {
+          out_x = 0.0f;
+          out_y = 0.0f;
+          const float hErr = wrapDeg(autoTargetHeading - heading_deg);
+          out_z = (fabsf(hErr) > 18.0f) ? constrain(hErr * 0.04f + 0.55f * (float)autoEscapeDir, -0.92f, 0.92f)
+                                        : (0.85f * (float)autoEscapeDir);
+          if ((elapsed >= 650u && min_front_mm > 460u) || now_ms >= autoStateUntil) {
+            resumeTankBioNav(now_ms);
+          }
+        }
+        break;
+      }
+
+      // ---- DEFAULT ~70%+ TANK / BIO-INSPIRED CRUISE ----
+      case AUTO_CRUISE_CLEAR:
+      case AUTO_THINKING_SCAN:
+      case AUTO_VEER_LEFT:
+      case AUTO_VEER_RIGHT:
+      case AUTO_CAUTIOUS_CREEP:
+      case AUTO_WALL_FOLLOW:
+      default: {
+        BioNavMecanum::Input bi{};
+        bi.now_ms = now_ms;
+        bi.dt_sec = dt_sec;
+        if (high_speed_auto) {
+          bi.base_fwd_pm = constrain(out_spd * 10.0f, 780.0f, 1000.0f);
+          bi.max_cap_pm = 1000.0f;
+          bi.caution_mm = 680u;
+          bi.cruise_mm = 1350u;
+          bi.scurve_kp = 1.05f;
+          out_spd = constrain(out_spd, 78.0f, 100.0f);
+        } else {
+          const float cap_pm = constrain(out_spd * 10.0f, 320.0f, 820.0f);
+          bi.base_fwd_pm = cap_pm;
+          bi.max_cap_pm = fmaxf(cap_pm, 720.0f);
+          bi.scurve_kp = 0.85f;
+        }
+        bi.stop_mm = STOP_F;
+        for (int c = 0; c < 8; ++c) bi.col_min_mm[c] = col_min_mm[c];
+        bi.min_front_mm = min_front_mm;
+        bi.left_clear_mm = left_clear_mm;
+        bi.right_clear_mm = right_clear_mm;
+        bi.side_left_mm = side_left_mm;
+        bi.side_right_mm = side_right_mm;
+        bi.imu_ok = imu_ok;
+        bi.yaw_rad = yaw_rad;
+        bi.gz_radps = gz_radps;
+        bi.odom_x_m = odom_x_m;
+        bi.odom_y_m = odom_y_m;
+        bi.allow_curiosity = true;
+        bi.map = &localMap;
+
+        const BioNavMecanum::Output bo = bioNav.step(bi);
+        out_x = 0.0f; // Strict tank/differential kinematics in default cruise!
+        out_y = bo.out_y;
+        out_z = bo.out_z;
+        panLookDeg = constrain(bo.best_sector_norm * 18.0f, -18.0f, 18.0f);
+
+        if (bo.gait == BioNavMecanum::Gait::CURIOUS_INSPECT) {
+          autoState = AUTO_THINKING_SCAN;
+        } else if (fabsf(bo.out_z) >= 0.16f) {
+          autoState = (bo.out_z > 0.0f) ? AUTO_VEER_LEFT : AUTO_VEER_RIGHT;
+        } else if (min_front_mm < 520u) {
+          autoState = AUTO_CAUTIOUS_CREEP;
+        } else {
+          autoState = AUTO_CRUISE_CLEAR;
+        }
+        break;
       }
     }
   }
 
+private:
+  void chooseHolonomicEscape(uint16_t min_f, uint16_t sl, uint16_t sr,
+                             uint16_t rl, uint16_t rr, float yaw_rad, uint32_t now_ms) {
+    holoLockYawRad = yaw_rad;
+    orbitStartYawRad = yaw_rad;
+    const uint16_t openSide = (autoEscapeDir > 0) ? sl : sr;
+    const uint16_t openRearDiag = (autoEscapeDir > 0) ? (rl >= 25u ? rl : 1200u) : (rr >= 25u ? rr : 1200u);
 
-  // 12-State Navigation FSM Step
-  void runAutonomous(float &out_x, float &out_y, float &out_z, float &out_spd,
-                     uint16_t dF, uint16_t dR, float heading, float odomX, float odomY,
-                     float dynJerk, uint8_t impactDir, uint32_t impactUntil,
-                     bool radar_moving, uint32_t now_ms) {
-
-    updateSensoryFusion(dF, dR, heading, odomX, odomY, now_ms);
-
-    // Priority 1: Physical impact reflex (State 11)
-    if (now_ms < impactUntil && impactDir != IMPACT_NONE && autoState != AUTO_IMPACT_REFLEX) {
-      autoState = AUTO_IMPACT_REFLEX;
+    if (escapeRepeatCount >= 3 || (sl < 260u && sr < 260u && min_f < 260u)) {
+      autoState = AUTO_HOLO_SHIMMY;
       autoStateStart = now_ms;
-      autoStateUntil = now_ms + 500;
-      autoPhaseSwitched = true;
-    }
-
-    // Stuck & Trap Evaluation
-    uint16_t STOP_F = 350;
-    uint16_t WARN_F = 800;
-    bool isBoxedIn = (dF > 0 && dF < STOP_F);
-
-    // Oscillation Trap: 3 turns within 6s or <12cm progress in 3.0s
-    bool isOscillationTrap = false;
-    if (now_ms - escapeTurnTimes[escapeTurnIdx] < 6000 && escapeTurnTimes[2] > 0) {
-      isOscillationTrap = true;
-    }
-    if (now_ms - lastProgressCheckTime >= 3000) {
-      float netDist = sqrtf((odomX - checkOdomX) * (odomX - checkOdomX) +
-                            (odomY - checkOdomY) * (odomY - checkOdomY));
-      if (netDist < 12.0f && fabsf(out_y) > 0.12f) {
-        isOscillationTrap = true;
-      }
-      lastProgressCheckTime = now_ms;
-      checkOdomX = odomX;
-      checkOdomY = odomY;
-    }
-
-    // Range-rate Stall & IMU Jerk Discrepancy:
-    // Commanded forward motion while range does not change and high jerk or zero delta
-    bool isStall = false;
-    if (fabsf(out_y) > 0.35f && dF > 0) {
-      if (abs((int)dF - (int)prevDF) < 12) {
-        if (stallStartMs == 0) stallStartMs = now_ms;
-        else if (now_ms - stallStartMs > 900) isStall = true;
-      } else {
-        stallStartMs = 0; prevDF = dF;
-      }
+      autoStateUntil = now_ms + 1150u;
+    } else if (openSide >= 420u && min_f < 250u && openRearDiag >= 420u) {
+      holoDiagForward = false;
+      autoState = AUTO_HOLO_DIAG;
+      autoStateStart = now_ms;
+      autoStateUntil = now_ms + 720u;
+    } else if (openSide >= 360u && (escapeRepeatCount == 1)) {
+      autoState = AUTO_HOLO_STRAFE;
+      autoStateStart = now_ms;
+      autoStateUntil = now_ms + 750u;
+    } else if (openSide >= 340u) {
+      autoState = AUTO_HOLO_ORBIT;
+      autoStateStart = now_ms;
+      autoStateUntil = now_ms + 920u;
     } else {
-      stallStartMs = 0; prevDF = dF;
-    }
-
-    // Trigger Stuck Alert State when in forward states
-    bool inForwardState = (autoState == AUTO_CRUISE_CLEAR || autoState == AUTO_THINKING_SCAN ||
-                           autoState == AUTO_CAUTIOUS_CREEP || autoState == AUTO_VEER_LEFT ||
-                           autoState == AUTO_VEER_RIGHT || autoState == AUTO_WALL_FOLLOW);
-
-    if ((isBoxedIn || isOscillationTrap || isStall) && inForwardState) {
-      escapeTurnTimes[escapeTurnIdx] = now_ms;
-      escapeTurnIdx = (escapeTurnIdx + 1) % 3;
-      autoState = AUTO_STUCK_DETECTED;
+      autoState = AUTO_HOLO_SHIMMY;
       autoStateStart = now_ms;
-      autoStateUntil = now_ms + 180;
-      autoPhaseSwitched = true;
+      autoStateUntil = now_ms + 1150u;
     }
+  }
 
-    // --- 12-State Navigation Execution ---
-    out_x = 0.0f; // Pure tank / differential kinematics
-
-    switch (autoState) {
-      case AUTO_CRUISE_CLEAR: { // State 0: Corridor clear forward cruise
-        if (dF > 0 && (dF < WARN_F || (radar_moving && dF < 1200))) {
-          autoState = AUTO_THINKING_SCAN;
-          autoStateStart = now_ms;
-          autoStateUntil = now_ms + 180;
-          autoPhaseSwitched = true;
-          out_y = 0.25f; out_z = 0.0f;
-        } else {
-          out_y = 0.95f; out_z = 0.0f;
-          out_spd = constrain(out_spd, 20.0f, 85.0f);
-        }
-        break;
-      }
-
-      case AUTO_THINKING_SCAN: { // State 1: Brief scan evaluating polar histogram
-        out_y = 0.20f; out_z = 0.0f;
-        if (now_ms >= autoStateUntil) {
-          if (dF > 0 && dF < STOP_F) {
-            autoState = AUTO_PLANNING_PATH;
-            autoPhaseSwitched = true;
-          } else if (dF > 0 && dF <= WARN_F) {
-            autoState = AUTO_CAUTIOUS_CREEP;
-            autoPhaseSwitched = true;
-          } else {
-            autoState = AUTO_CRUISE_CLEAR;
-            autoPhaseSwitched = true;
-          }
-        }
-        break;
-      }
-
-      case AUTO_PLANNING_PATH: { // State 2: Select lowest-cost polar histogram sector
-        out_y = 0.0f; out_z = 0.0f;
-        int bestSector = -1;
-        float bestCost = 999999.0f;
-        for (int s = 0; s < 12; s++) {
-          float sectorAng = -180.0f + (float)s * 30.0f + 15.0f;
-          float diffFromCurrent = fabsf(wrapDeg(sectorAng - heading));
-          float cost = polarHist[s];
-          if (diffFromCurrent < 60.0f) cost += 15.0f; // slight penalty for current forward path
-          if (cost < bestCost) {
-            bestCost = cost;
-            bestSector = s;
-          }
-        }
-        autoTargetHeading = -180.0f + (float)bestSector * 30.0f + 15.0f;
-        autoEscapeDir = (wrapDeg(autoTargetHeading - heading) >= 0.0f) ? 1 : -1;
-        autoState = AUTO_COMPASS_PIVOT;
-        autoStateStart = now_ms;
-        autoStateUntil = now_ms + 1200;
-        autoPhaseSwitched = true;
-        break;
-      }
-
-      case AUTO_VEER_LEFT: { // State 3: Proportional left arc
-        out_z = 0.45f;
-        out_y = 0.70f;
-        if (dF == 0 || dF > 600) {
-          autoState = AUTO_CRUISE_CLEAR;
-          autoPhaseSwitched = true;
-        } else if (dF > 0 && dF < 280) {
-          autoState = AUTO_THINKING_SCAN;
-          autoStateStart = now_ms;
-          autoStateUntil = now_ms + 180;
-          autoPhaseSwitched = true;
-        }
-        break;
-      }
-
-      case AUTO_VEER_RIGHT: { // State 4: Proportional right arc
-        out_z = -0.45f;
-        out_y = 0.70f;
-        if (dF == 0 || dF > 600) {
-          autoState = AUTO_CRUISE_CLEAR;
-          autoPhaseSwitched = true;
-        } else if (dF > 0 && dF < 280) {
-          autoState = AUTO_THINKING_SCAN;
-          autoStateStart = now_ms;
-          autoStateUntil = now_ms + 180;
-          autoPhaseSwitched = true;
-        }
-        break;
-      }
-
-      case AUTO_CAUTIOUS_CREEP: { // State 5: Slow precision creep
-        out_y = 0.40f;
-        out_z = 0.0f;
-        out_spd = constrain(out_spd * 0.70f, 15.0f, 40.0f);
-        if (dF == 0 || dF > 600) {
-          autoState = AUTO_CRUISE_CLEAR;
-          autoPhaseSwitched = true;
-        } else if (dF > 0 && dF < 260) {
-          autoState = AUTO_PLANNING_PATH;
-          autoPhaseSwitched = true;
-        }
-        break;
-      }
-
-      case AUTO_STUCK_DETECTED: { // State 6: Stall / boxed-in alert pause
-        out_y = 0.0f; out_z = 0.0f;
-        if (now_ms >= autoStateUntil) {
-          if (isOscillationTrap) {
-            autoState = AUTO_SCURVE_ESCAPE;
-            autoStateStart = now_ms;
-            autoStateUntil = now_ms + 850;
-          } else {
-            autoState = AUTO_REVERSE_BACKTRACK;
-            autoStateStart = now_ms;
-            autoStateUntil = now_ms + 750;
-          }
-          autoPhaseSwitched = true;
-        }
-        break;
-      }
-
-      case AUTO_REVERSE_BACKTRACK: { // State 7: Defensive reverse along breadcrumb
-        out_y = -0.80f;
-        out_z = -0.15f * (float)autoEscapeDir;
-        out_spd = constrain(out_spd * 1.15f, 25.0f, 90.0f);
-        bool clearanceOpen = (now_ms - autoStateStart >= 400) && (dF == 0 || dF > 450);
-        bool rearBlocked = (dR > 0 && dR < 180);
-        if (now_ms >= autoStateUntil || clearanceOpen || rearBlocked) {
-          autoState = AUTO_PLANNING_PATH;
-          autoPhaseSwitched = true;
-        }
-        break;
-      }
-
-      case AUTO_SCURVE_ESCAPE: { // State 8: Reverse + lateral S-curve arc
-        out_y = -0.80f;
-        out_z = -0.70f * (float)autoEscapeDir;
-        out_spd = constrain(out_spd * 1.15f, 25.0f, 90.0f);
-        bool rearBlocked = (dR > 0 && dR < 180);
-        if (now_ms >= autoStateUntil || rearBlocked) {
-          autoState = AUTO_PLANNING_PATH;
-          autoPhaseSwitched = true;
-        }
-        break;
-      }
-
-      case AUTO_COMPASS_PIVOT: { // State 9: In-place compass-locked pivot
-        out_y = 0.0f;
-        float hErr = wrapDeg(autoTargetHeading - heading);
-        out_z = constrain(hErr * 0.035f + 0.35f * (float)autoEscapeDir, -0.85f, 0.85f);
-        if (fabsf(hErr) < 35.0f) {
-          out_z *= constrain(fabsf(hErr) / 35.0f, 0.45f, 1.0f);
-        }
-        if (fabsf(hErr) < 18.0f || now_ms >= autoStateUntil) {
-          autoState = AUTO_CRUISE_CLEAR;
-          autoPhaseSwitched = true;
-        }
-        break;
-      }
-
-      case AUTO_WALL_FOLLOW: { // State 10: Parallel wall contour
-        out_y = 0.70f;
-        out_z = 0.0f;
-        if (dF > 0 && dF < 450) {
-          autoState = AUTO_THINKING_SCAN;
-          autoStateStart = now_ms;
-          autoStateUntil = now_ms + 180;
-          autoPhaseSwitched = true;
-        }
-        break;
-      }
-
-      case AUTO_IMPACT_REFLEX: { // State 11: Emergency reverse reflex
-        out_y = (impactDir == IMPACT_REAR) ? 0.75f : -0.80f;
-        out_z = (impactDir == IMPACT_LEFT ? -0.75f : 0.75f);
-        out_spd = max(out_spd, 65.0f);
-        if (now_ms >= autoStateUntil) {
-          autoState = AUTO_PLANNING_PATH;
-          autoPhaseSwitched = true;
-        }
-        break;
-      }
-
-      default:
-        autoState = AUTO_CRUISE_CLEAR;
-        break;
+  void enterOrbitOrShimmy(uint16_t min_f, float yaw_rad, uint32_t now_ms) {
+    orbitStartYawRad = yaw_rad;
+    if (escapeRepeatCount < 2 && min_f >= 180u) {
+      autoState = AUTO_HOLO_ORBIT;
+      autoStateStart = now_ms;
+      autoStateUntil = now_ms + 880u;
+    } else {
+      autoState = AUTO_HOLO_SHIMMY;
+      autoStateStart = now_ms;
+      autoStateUntil = now_ms + 1100u;
     }
+  }
+
+  void resumeTankBioNav(uint32_t now_ms) {
+    autoState = AUTO_CRUISE_CLEAR;
+    autoStateStart = now_ms;
+    autoStateUntil = now_ms;
+    bioNav.reset();
+    stuckMon.resetWindow();
+    stallCooldownUntilMs = now_ms + 420u;
+    cleanDriveSinceMs = now_ms;
   }
 };

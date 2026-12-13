@@ -13,8 +13,10 @@ import asyncio
 import base64
 import threading
 import urllib.request
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Set, Dict, Any
+from typing import Set, Dict, Any, Optional, List, Tuple
 
 import uvicorn
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
@@ -44,7 +46,28 @@ try:
     )
 except ImportError:
     MODE_FLAG_HOLONOMIC = 1
-    MODE_NAMES = {0: "Normal", 1: "Holonomic", 2: "Auto", 3: "Calibration"}
+    MODE_NAMES = {
+        0: "Normal",
+        1: "Crawl",
+        2: "Cruise",
+        3: "Sport",
+        4: "Field-Oriented",
+        5: "Heading-Lock",
+        6: "Drift",
+        7: "Orbit",
+        8: "Tank",
+        9: "Auto",
+    }
+
+try:
+    from slam_host import VqfAttitudeTracker, TinySlam2D, HolonomicMppiPlanner
+    host_vqf = VqfAttitudeTracker()
+    host_slam = TinySlam2D()
+    host_mppi = HolonomicMppiPlanner()
+except Exception:
+    host_vqf = None
+    host_slam = None
+    host_mppi = None
 try:
     import sentry_sdk
     sentry_sdk.init(
@@ -79,7 +102,11 @@ AUTO_STATES = {
     8: ("S-CURVE ESCAPE", "Reversing and curving out of corner trap", "#9b59b6"),
     9: ("COMPASS PIVOT", "In-place pivot toward open heading", "#3498db"),
     10: ("WALL FOLLOW", "Parallel contour along obstacle wall", "#1abc9c"),
-    11: ("IMPACT REFLEX", "Emergency reverse-pivot collision reflex", "#ff0055")
+    11: ("IMPACT REFLEX", "Emergency reverse-pivot collision reflex", "#ff0055"),
+    12: ("HOLO STRAFE", "Holonomic lateral strafe dodge around trap", "#ff00aa"),
+    13: ("HOLO DIAG SLIP", "Holonomic 45-deg diagonal escape slice", "#a855f7"),
+    14: ("HOLO CRAB ORBIT", "Nose-locked holonomic orbit around corner", "#00d4ff"),
+    15: ("HOLO SHIMMY", "High-torque shear shimmy + screw unstick", "#ffbe00"),
 }
 
 # Store connected active WebSockets
@@ -117,6 +144,9 @@ latest_telemetry: Dict[str, Any] = {
     "ultra_mm": 0,
     "tof_l_mm": 0,
     "tof_r_mm": 0,
+    "tof_mm": None,
+    "tof_cm": None,
+    "tof8_ok": False,
     "virtual_tof_l_mm": 2000,
     "virtual_tof_r_mm": 2000,
     "virtual_front_mm": 2000,
@@ -127,8 +157,8 @@ latest_telemetry: Dict[str, Any] = {
     "voice_state": "IDLE_LISTEN",
     "obstacle_dots": [],
     "path_trail": [],
-    "mode": 1,
-    "mode_name": "Holonomic",
+    "mode": 0,
+    "mode_name": "Normal",
     "link_type": "Initializing...",
     "quaternion": [1.0, 0.0, 0.0, 0.0],
     "q": [1.0, 0.0, 0.0, 0.0],
@@ -165,18 +195,176 @@ latest_telemetry: Dict[str, Any] = {
     "pan": 1500,
     "tilt": 1500,
     "remote_mode": "DRIVE",
-    "scroll_active": True
+    "scroll_active": True,
+    "tof8_cols": [4000] * 8,
+    "odom_vx_mps": 0.0,
+    "odom_vy_mps": 0.0,
+    "odom_speed_mps": 0.0,
+    "travel_dir_deg": 0.0,
+    "slip_ratio": 0.0,
+    "odom_obs_x": 0.0,
+    "odom_obs_y": 0.0,
+    "slam_pose": {"x_m": 0.0, "y_m": 0.0, "yaw_deg": 0.0, "scans": 0},
+    "vqf": {"vqf_active": False, "mag_disturbed": False, "roll_deg": 0.0, "pitch_deg": 0.0, "yaw_deg": 0.0},
+    "mppi_hint": {"vx": 0.0, "vy": 0.0, "wz": 0.0},
+    "c3_linked": False,
+    "rp_alive": False,
+    "crash_prot": True,
+    "s3_bridge_ip": None,
+    "serial_port": None,
 }
 
 last_udp_packet_time = 0.0
-last_rover_addr = ("192.168.0.105", 8888)
+last_mec_rx_time = 0.0
+last_rover_addr = None
 rover_cmd_seq = 0
+rover_seq_lock = threading.Lock()
 udp_cmd_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 ros_node_bridge = None
 
+s3_bridge_ip: Optional[str] = os.environ.get("S3_REMOTE_IP") or None
+s3_bridge_udp_port: int = 14550
+last_s3_rx_time: float = 0.0
+s3_http_cmd_queue: deque = deque(maxlen=12)
+s3_http_cmd_lock = threading.Lock()
+s3_serial_conn: Any = None
+s3_serial_port_name: Optional[str] = None
+s3_serial_lock = threading.Lock()
+s3_serial_stop_evt = threading.Event()
+s3_serial_thread: Optional[threading.Thread] = None
+_last_s3_scan_ts: float = 0.0
+
+MSG_ROVER_CMD = 0x01
+MSG_TELEM = 0x02
+MSG_ENCODER = 0x03
+MSG_CALIB = 0x04
+MSG_PING = 0x05
+MSG_ACK = 0x06
+MSG_CONFIG = 0x07
+MSG_RAW_PWM = 0x08
+MSG_TOF8 = 0x09
+
+PKT_MAGIC_MEC = 0xA7
+PKT_TYPE_PING = 1
+PKT_TYPE_ACK = 2
+PKT_TYPE_DRIVE = 3
+PKT_TYPE_STOP = 4
+PKT_TYPE_MODE = 5
+PKT_TYPE_ROTATE = 6
+PKT_TYPE_HEADING_RESET = 7
+PKT_TYPE_TELEM = 8
+PKT_TYPE_CALIB = 9
+PKT_TYPE_TELEM_EXT = 10
+
+FLAG_TURBO = 0x01
+FLAG_CRAWL = 0x02
+FLAG_AUTO = 0x04
+FLAG_CRASH_OFF = 0x08
+FLAG_IMPACT = 0x10
+FLAG_RP_ALIVE = 0x20
+FLAG_C3_BRIDGE = 0x40
+FLAG_TOF8_OK = 0x80
+
+CAL_GYRO_OK = 0x01
+CAL_MAG_OK = 0x02
+CAL_LEVEL_OK = 0x04
+CAL_STILL = 0x08
+
+def _get_local_ips() -> Set[str]:
+    ips = {"127.0.0.1", "0.0.0.0"}
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ips.add(info[4][0])
+    except OSError:
+        pass
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("8.8.8.8", 80))
+            ips.add(s.getsockname()[0])
+        finally:
+            s.close()
+    except OSError:
+        pass
+    return ips
+
+_SELF_IPS = _get_local_ips()
+
+def _is_self_ip(ip_str: str) -> bool:
+    return ip_str in _SELF_IPS
+
+def _rover_crc16(data: bytes, init: int = 0xFFFF) -> int:
+    crc = init
+    for byte in data:
+        crc ^= (byte << 8) & 0xFFFF
+        for _ in range(8):
+            if crc & 0x8000:
+                crc = ((crc << 1) ^ 0x1021) & 0xFFFF
+            else:
+                crc = (crc << 1) & 0xFFFF
+    return crc
+
+def _pack_rover_pkt(pkt_type: int, x_val: int, y_val: int, z_val: int,
+                    speed: int, mode: int, flags: int, arg: int = 0) -> bytes:
+    global rover_cmd_seq
+    with rover_seq_lock:
+        rover_cmd_seq = (rover_cmd_seq + 1) & 0xFFFF
+        seq = rover_cmd_seq
+    x_c = int(max(-100, min(100, x_val)))
+    y_c = int(max(-100, min(100, y_val)))
+    z_c = int(max(-100, min(100, z_val)))
+    spd_c = int(max(0, min(100, speed)))
+    mode_c = int(max(0, min(9, mode)))
+    return struct.pack(
+        '<BBbbbBBBhH',
+        PKT_MAGIC_MEC, int(pkt_type) & 0xFF, x_c, y_c, z_c,
+        spd_c, mode_c, int(flags) & 0xFF, int(arg), seq
+    )
+
+def _pack_rover_link_frame(msg_type: int, payload: bytes) -> bytes:
+    hdr = bytes([0xAA, 0x55, msg_type & 0xFF, len(payload) & 0xFF])
+    crc = _rover_crc16(bytes([msg_type & 0xFF, len(payload) & 0xFF]) + payload)
+    return hdr + payload + struct.pack('>H', crc)
+
+def _send_rover_raw_packet(pkt: bytes):
+    global s3_serial_conn, s3_serial_port_name
+    with s3_serial_lock:
+        if s3_serial_conn is not None:
+            try:
+                s3_serial_conn.write(_pack_rover_link_frame(MSG_ROVER_CMD, pkt))
+                return
+            except Exception:
+                s3_serial_stop_evt.set()
+                try:
+                    s3_serial_conn.close()
+                except Exception:
+                    pass
+                s3_serial_conn = None
+                s3_serial_port_name = None
+                latest_telemetry["serial_port"] = None
+
+    targets = set()
+    if s3_bridge_ip and not _is_self_ip(s3_bridge_ip):
+        targets.add((s3_bridge_ip, s3_bridge_udp_port))
+    if last_rover_addr and not _is_self_ip(last_rover_addr[0]):
+        targets.add((last_rover_addr[0], 8888))
+        targets.add(last_rover_addr)
+    targets.add((active_pi_cam_ip, 8888))
+    legacy_ip = os.environ.get("MECANUM_LEGACY_IP")
+    if legacy_ip:
+        targets.add((legacy_ip, 8888))
+
+    for target in targets:
+        try:
+            udp_cmd_sock.sendto(pkt, target)
+        except Exception:
+            pass
+
+    if s3_bridge_ip and (time.time() - last_s3_rx_time) > 0.8:
+        with s3_http_cmd_lock:
+            s3_http_cmd_queue.append(pkt)
+
 def send_rover_drive_packet(vx: float, vy: float, vz: float, speed: int = 50, mode: int = 0, flags: int = 0):
-    global rover_cmd_seq, last_rover_addr
-    rover_cmd_seq = (rover_cmd_seq + 1) & 0xFFFF
     # Map Web Dashboard coordinate convention to Rover kinematics:
     # vx (Forward/Backward) -> RoverPkt.y (-100 to 100)
     # vy (Strafe Left/Right) -> RoverPkt.x (-100 to 100)
@@ -184,23 +372,9 @@ def send_rover_drive_packet(vx: float, vy: float, vz: float, speed: int = 50, mo
     x_val = int(max(-100, min(100, round(vy * 100.0))))
     y_val = int(max(-100, min(100, round(vx * 100.0))))
     z_val = int(max(-100, min(100, round(vz * 50.0))))
-    is_stop = (abs(x_val) == 0 and abs(y_val) == 0 and abs(z_val) == 0)
-    pkt_type = 4 if is_stop else 3  # PKT_STOP = 4, PKT_DRIVE = 3
-
-    pkt = struct.pack('<BBbbbBBhH', 0xA7, pkt_type, x_val, y_val, z_val, int(speed), int(mode), int(flags), 0, rover_cmd_seq)
-
-    targets = set()
-    if last_rover_addr:
-        targets.add((last_rover_addr[0], 8888))
-        targets.add(last_rover_addr)
-    targets.add(("192.168.0.105", 8888))
-    targets.add(("192.168.0.101", 8888))
-
-    for target in targets:
-        try:
-            udp_cmd_sock.sendto(pkt, target)
-        except Exception:
-            pass
+    # Preserve user's selected mode on zero-velocity key release; explicit E-STOP uses PKT_TYPE_STOP.
+    pkt = _pack_rover_pkt(PKT_TYPE_DRIVE, x_val, y_val, z_val, speed, mode, flags, 0)
+    _send_rover_raw_packet(pkt)
 
 class WebRosBridgeNode(Node if rclpy else object):
     def __init__(self):
@@ -353,29 +527,35 @@ def update_sensory_memory(rx_m: float, ry_m: float, hd_deg: float, us_mm: int, t
     for i in range(12):
         polar_hist[i] *= 0.96
 
-    # 3. Project physical + visual camera hits into world coordinates
+    # 3. Project physical ToF hits into world coordinates (ROS2 REP-103 body frame)
+    # No ultrasonic hardware on Mecanum rover:
+    #   4x VL53L0X perimeter: Left +90° (0, +0.0515), Right -90° (0, -0.0515),
+    #                        RL +135° (-0.080, +0.0696), RR -135° (-0.080, -0.0696)
+    #   1x VL53L5CX 8x8 mast: 0° at (0, 0, z=0.150m) spanning ±22.5°
     hd_rad = math.radians(hd_deg)
-    # Sensor offsets (sx, sy in meters) and beam angles (rel_ang_deg)
-    # Coordinate system: sx = forward (m), sy = lateral left (m)
     readings = []
-    t_fl = latest_telemetry.get('tof_fl_mm', tof_l_mm)
-    t_fr = latest_telemetry.get('tof_fr_mm', tof_l_mm)
     t_rl = latest_telemetry.get('tof_rl_mm', tof_r_mm)
     t_rr = latest_telemetry.get('tof_rr_mm', tof_r_mm)
     t_pt = latest_telemetry.get('tof_pt_mm', 0)
-    u_l = latest_telemetry.get('us_l_mm', us_mm)
-    u_r = latest_telemetry.get('us_r_mm', 0)
+    tof_l_side = latest_telemetry.get('us_l_mm', us_mm)
+    tof_r_side = latest_telemetry.get('us_r_mm', 0)
 
-    # 5x VL53L0X ToF (FL 0°, FR 0°, RL +135°, RR -135°, PT 0°)
-    if 25 <= t_fl <= 1500: readings.append((t_fl, 0.0, 0.080, 0.0696))
-    if 25 <= t_fr <= 1500: readings.append((t_fr, 0.0, 0.080, -0.0696))
-    if 25 <= t_rl <= 1500: readings.append((t_rl, 135.0, -0.080, 0.0696))
-    if 25 <= t_rr <= 1500: readings.append((t_rr, -135.0, -0.080, -0.0696))
-    if 25 <= t_pt <= 1500: readings.append((t_pt, 0.0, 0.080, 0.0))
+    if 25 <= tof_l_side <= 1900: readings.append((tof_l_side, 90.0, 0.0, 0.0515))
+    if 25 <= tof_r_side <= 1900: readings.append((tof_r_side, -90.0, 0.0, -0.0515))
+    if 25 <= t_rl <= 1900: readings.append((t_rl, 135.0, -0.080, 0.0696))
+    if 25 <= t_rr <= 1900: readings.append((t_rr, -135.0, -0.080, -0.0696))
 
-    # 2x Ultrasonic (Left +90°, Right -90°)
-    if 35 <= u_l <= 2500: readings.append((u_l, 90.0, 0.0, 0.0515))
-    if 35 <= u_r <= 2500: readings.append((u_r, -90.0, 0.0, -0.0515))
+    tof8_cols = latest_telemetry.get('tof8_cols') or []
+    added_tof8 = False
+    if len(tof8_cols) >= 8:
+        dtheta_deg = 45.0 / 8.0
+        for c in range(8):
+            d_c = int(tof8_cols[c])
+            if 25 <= d_c <= 2500:
+                readings.append((d_c, (3.5 - c) * dtheta_deg, 0.0, 0.0))
+                added_tof8 = True
+    if not added_tof8 and 25 <= t_pt <= 2500:
+        readings.append((t_pt, 0.0, 0.0, 0.0))
 
     pi_cam = latest_telemetry.get("pi_cam", {})
     if pi_cam.get("cam_online") and (now - pi_cam.get("last_seen", 0) < 2.5):
@@ -532,8 +712,81 @@ async def ros2_autonomy_computation_loop():
         await asyncio.sleep(0.05)
 
 
+def run_host_slam_pipeline(imu_updated: bool = False):
+    """Run lightweight VQF + TinySLAM + Omni MPPI on 4th-gen Core i7 host."""
+    if imu_updated and host_vqf is not None:
+        g_dps = latest_telemetry.get("gyro", [0.0, 0.0, 0.0])
+        a_raw = latest_telemetry.get("accel", [0.0, 0.0, 1.0])
+        # Convert m/s^2 if needed (>3.0) else already in g
+        a_scale = (1.0 / 9.80665) if max(abs(a_raw[0]), abs(a_raw[1]), abs(a_raw[2])) > 3.0 else 1.0
+        a_g = [a_raw[0] * a_scale, a_raw[1] * a_scale, a_raw[2] * a_scale]
+        m_raw = latest_telemetry.get("mag")
+        latest_telemetry["vqf"] = host_vqf.update(g_dps, a_g, m_raw)
+
+    if host_slam is not None:
+        cols = latest_telemetry.get("tof8_cols", [4000] * 8)
+        l0x = [
+            latest_telemetry.get("us_l_mm", 0),
+            latest_telemetry.get("us_r_mm", 0),
+            latest_telemetry.get("tof_rl_mm", 0),
+            latest_telemetry.get("tof_rr_mm", 0),
+        ]
+        pts = TinySlam2D.build_scan_points(cols, l0x)
+        sx, sy, syaw = host_slam.step(
+            latest_telemetry.get("pos_x", 0.0),
+            latest_telemetry.get("pos_y", 0.0),
+            latest_telemetry.get("yaw", 0.0),
+            pts,
+        )
+        latest_telemetry["slam_pose"] = {
+            "x_m": round(sx, 3),
+            "y_m": round(sy, 3),
+            "yaw_deg": round(math.degrees(syaw), 1),
+            "scans": host_slam.scan_count,
+        }
+        if host_mppi is not None and (host_slam.scan_count % 2 == 0):
+            vx, vy, wz = host_mppi.plan_step(host_slam, pref_tank=0.7)
+            latest_telemetry["mppi_hint"] = {"vx": round(vx, 3), "vy": round(vy, 3), "wz": round(wz, 3)}
+
+
 def process_rover_payload(payload_str: str, link_label: str = "UDP"):
     global last_udp_packet_time
+    if payload_str.startswith("TOF8,"):
+        parts = payload_str.strip().split(",")[1:]
+        if len(parts) >= 8:
+            try:
+                cols = [int(p) for p in parts[:8]]
+                latest_telemetry["tof8_cols"] = cols
+                valid_cols = [v for v in cols if 15 <= v < 3900]
+                latest_telemetry["tof8_ok"] = len(valid_cols) > 0
+                if valid_cols:
+                    min_f = min(valid_cols)
+                    latest_telemetry["tof_pt_mm"] = min_f
+                    latest_telemetry["tof_mm"] = min_f
+                    latest_telemetry["tof_cm"] = round(min_f / 10.0, 1)
+                run_host_slam_pipeline(imu_updated=False)
+            except Exception:
+                pass
+        return
+    if payload_str.startswith("O,"):
+        parts = payload_str.strip().split(",")[1:]
+        if len(parts) >= 9:
+            try:
+                latest_telemetry["odom_vx_mps"] = round(float(parts[0]), 3)
+                latest_telemetry["odom_vy_mps"] = round(float(parts[1]), 3)
+                latest_telemetry["odom_speed_mps"] = round(float(parts[2]), 3)
+                latest_telemetry["travel_dir_deg"] = round(float(parts[3]), 1)
+                latest_telemetry["slip_ratio"] = round(float(parts[4]), 2)
+                latest_telemetry["odom_obs_x"] = round(float(parts[5]), 1)
+                latest_telemetry["odom_obs_y"] = round(float(parts[6]), 1)
+                px_cm, py_cm = float(parts[7]), float(parts[8])
+                latest_telemetry["pos_x_cm"] = round(px_cm, 1)
+                latest_telemetry["pos_y_cm"] = round(py_cm, 1)
+                latest_telemetry["pos_x"] = round(px_cm / 100.0, 3)
+                latest_telemetry["pos_y"] = round(py_cm / 100.0, 3)
+            except Exception:
+                pass
+        return
     if payload_str.startswith("ROVER_MODE:"):
         latest_telemetry["remote_mode"] = payload_str.strip().split(":", 1)[1].strip()
         return
@@ -573,7 +826,7 @@ def process_rover_payload(payload_str: str, link_label: str = "UDP"):
                     latest_telemetry['tof_rr_mm'] = int(parts[7])
                     latest_telemetry['tof_pt_mm'] = int(parts[8])
                     latest_telemetry['tof_l_mm'] = int(parts[4])
-                    latest_telemetry['tof_r_mm'] = int(parts[6])
+                    latest_telemetry['tof_r_mm'] = int(parts[5])
                     latest_telemetry['mode'] = int(parts[9])
                     latest_telemetry['mode_name'] = MODE_NAMES.get(int(parts[9]), f"Mode {parts[9]}")
                 elif len(parts) >= 6:
@@ -675,7 +928,7 @@ def process_rover_payload(payload_str: str, link_label: str = "UDP"):
         latest_telemetry['tof_rr_mm'] = int(tof[3])
         latest_telemetry['tof_pt_mm'] = int(tof[4])
         latest_telemetry['tof_l_mm'] = int(tof[0])
-        latest_telemetry['tof_r_mm'] = int(tof[2])
+        latest_telemetry['tof_r_mm'] = int(tof[1])
     elif isinstance(tof, list) and len(tof) >= 2:
         latest_telemetry['tof_fl_mm'] = int(tof[0])
         latest_telemetry['tof_fr_mm'] = int(tof[0])
@@ -735,7 +988,8 @@ def process_rover_payload(payload_str: str, link_label: str = "UDP"):
     if 'vs' in t or 'voice_state' in t:
         latest_telemetry['voice_state'] = str(t.get('vs', t.get('voice_state', 'IDLE_LISTEN')))
 
-    # Update Sensory Fusion Memory & Virtual ToF raycasting
+    # Update Sensory Fusion Memory, Host VQF/TinySLAM & Virtual ToF raycasting
+    run_host_slam_pipeline(imu_updated=('g' in t and 'a' in t))
     update_sensory_memory(
         latest_telemetry['pos_x'],
         latest_telemetry['pos_y'],
@@ -750,8 +1004,405 @@ def process_rover_payload(payload_str: str, link_label: str = "UDP"):
         ros_node_bridge.publish_telemetry(t)
 
 
+def _apply_quat_euler(q0: float, q1: float, q2: float, q3: float) -> Tuple[float, float, float]:
+    roll_deg = math.degrees(math.atan2(2.0 * (q0 * q1 + q2 * q3), 1.0 - 2.0 * (q1 * q1 + q2 * q2)))
+    sinp = 2.0 * (q0 * q2 - q3 * q1)
+    if sinp >= 1.0:
+        pitch_deg = 90.0
+    elif sinp <= -1.0:
+        pitch_deg = -90.0
+    else:
+        pitch_deg = math.degrees(math.asin(sinp))
+    yaw_deg = math.degrees(math.atan2(2.0 * (q0 * q3 + q1 * q2), 1.0 - 2.0 * (q2 * q2 + q3 * q3)))
+    yaw_deg = (yaw_deg + 3600.0) % 360.0
+    return roll_deg, pitch_deg, yaw_deg
+
+def _clear_stale_sensor_telemetry():
+    latest_telemetry['us_l_mm'] = 0
+    latest_telemetry['us_r_mm'] = 0
+    latest_telemetry['ultra_mm'] = 0
+    latest_telemetry['tof_fl_mm'] = 0
+    latest_telemetry['tof_fr_mm'] = 0
+    latest_telemetry['tof_rl_mm'] = 0
+    latest_telemetry['tof_rr_mm'] = 0
+    latest_telemetry['tof_pt_mm'] = 0
+    latest_telemetry['tof_l_mm'] = 0
+    latest_telemetry['tof_r_mm'] = 0
+    latest_telemetry['tof_mm'] = None
+    latest_telemetry['tof_cm'] = None
+    latest_telemetry['tof8_ok'] = False
+    latest_telemetry['tof8_cols'] = [4000] * 8
+    latest_telemetry['w'] = [0, 0, 0, 0]
+    latest_telemetry['wheel_speeds'] = [0, 0, 0, 0]
+    latest_telemetry['pwm_fl'] = 0
+    latest_telemetry['pwm_fr'] = 0
+    latest_telemetry['pwm_rl'] = 0
+    latest_telemetry['pwm_rr'] = 0
+
+
+def _update_link_label(link_label: str, c3_linked: bool, rp_alive: bool):
+    global last_mec_rx_time
+    last_mec_rx_time = time.time()
+    latest_telemetry["c3_linked"] = bool(c3_linked)
+    latest_telemetry["rp_alive"] = bool(rp_alive)
+    if c3_linked and not rp_alive:
+        latest_telemetry["link_type"] = f"{link_label} (C3 Only - RP2040 Down)"
+        _clear_stale_sensor_telemetry()
+    elif rp_alive:
+        latest_telemetry["link_type"] = f"{link_label} (S3->C3->RP2040)"
+    else:
+        latest_telemetry["link_type"] = f"{link_label} (Zero-Lag)"
+
+def _ingest_telem_46(pkt: bytes, link_label: str) -> bool:
+    if len(pkt) != 46 or pkt[0] != PKT_MAGIC_MEC or pkt[1] != PKT_TYPE_TELEM:
+        return False
+    (
+        _magic, _ptype,
+        q0_i, q1_i, q2_i, q3_i,
+        gx_i, gy_i, gz_i,
+        ax_i, ay_i, az_i,
+        ultra_mm, tof0_mm, tof1_mm,
+        w0, w1, w2, w3,
+        px_cm, py_cm,
+        bat_mv, cal_flags, mag_cov, _seq
+    ) = struct.unpack('<BB4h3h3hH2H4h2hHBBH', pkt)
+
+    q_vals = [q0_i / 16384.0, q1_i / 16384.0, q2_i / 16384.0, q3_i / 16384.0]
+    q_norm_sq = sum(v * v for v in q_vals)
+    if q_norm_sq > 0.05:
+        roll_deg, pitch_deg, yaw_deg = _apply_quat_euler(*q_vals)
+        latest_telemetry['q'] = [round(v, 5) for v in q_vals]
+        latest_telemetry['quaternion'] = latest_telemetry['q']
+        latest_telemetry['yaw_deg'] = round(yaw_deg, 1)
+        latest_telemetry['yaw'] = math.radians(yaw_deg)
+        latest_telemetry['mag_heading'] = math.radians(yaw_deg)
+        latest_telemetry['pitch_deg'] = round(pitch_deg, 1)
+        latest_telemetry['roll_deg'] = round(roll_deg, 1)
+
+    g_vals = [round(gx_i / 16.0, 4), round(gy_i / 16.0, 4), round(gz_i / 16.0, 4)]
+    a_vals = [round(ax_i / 1000.0, 4), round(ay_i / 1000.0, 4), round(az_i / 1000.0, 4)]
+    latest_telemetry['g'] = g_vals
+    latest_telemetry['gyro'] = g_vals
+    latest_telemetry['a'] = a_vals
+    latest_telemetry['accel'] = a_vals
+
+    wheels = [int(w0), int(w1), int(w2), int(w3)]
+    latest_telemetry['w'] = wheels
+    latest_telemetry['wheel_speeds'] = wheels
+    latest_telemetry['pwm_fl'] = wheels[0]
+    latest_telemetry['pwm_fr'] = wheels[1]
+    latest_telemetry['pwm_rl'] = wheels[2]
+    latest_telemetry['pwm_rr'] = wheels[3]
+
+    latest_telemetry['pos_x_cm'] = round(float(px_cm), 1)
+    latest_telemetry['pos_y_cm'] = round(float(py_cm), 1)
+    latest_telemetry['pos_x'] = round(px_cm / 100.0, 3)
+    latest_telemetry['pos_y'] = round(py_cm / 100.0, 3)
+
+    if ultra_mm > 0:
+        latest_telemetry['ultra_mm'] = int(ultra_mm)
+    if tof0_mm > 0 and latest_telemetry.get('tof_pt_mm', 0) == 0:
+        latest_telemetry['tof_pt_mm'] = int(tof0_mm)
+
+    as_id = int(bat_mv & 0xFF)
+    as_info = AUTO_STATES.get(as_id, ("CLEAR CRUISE", "Full corridor clear cruise", "#00ff88"))
+    latest_telemetry['auto_state_id'] = as_id
+    latest_telemetry['auto_state_name'] = as_info[0]
+    latest_telemetry['auto_state_desc'] = as_info[1]
+    latest_telemetry['auto_state_color'] = as_info[2]
+    latest_telemetry['battery_v'] = round(((bat_mv >> 8) * 0.1), 1)
+    latest_telemetry['cal_flags'] = int(cal_flags)
+    latest_telemetry['mag_coverage'] = int(mag_cov)
+
+    _update_link_label(link_label, True, True)
+    run_host_slam_pipeline(imu_updated=True)
+    update_sensory_memory(
+        latest_telemetry['pos_x'],
+        latest_telemetry['pos_y'],
+        latest_telemetry['yaw_deg'],
+        latest_telemetry['ultra_mm'],
+        latest_telemetry['tof_l_mm'],
+        latest_telemetry['tof_r_mm'],
+    )
+    if ros_node_bridge:
+        ros_node_bridge.publish_telemetry({
+            'q': latest_telemetry['q'],
+            'g': g_vals,
+            'a': a_vals,
+            'w': wheels,
+            'hd': latest_telemetry['yaw_deg'],
+        })
+    return True
+
+def _ingest_telem_54(pkt: bytes, link_label: str) -> bool:
+    if len(pkt) != 54 or pkt[0] != PKT_MAGIC_MEC or pkt[1] != PKT_TYPE_TELEM:
+        return False
+    unpacked = struct.unpack('<BB4h3h3h2H5H4h2hHBBH', pkt)
+    q_vals = [unpacked[2] / 16384.0, unpacked[3] / 16384.0, unpacked[4] / 16384.0, unpacked[5] / 16384.0]
+    if sum(v * v for v in q_vals) > 0.05:
+        roll_deg, pitch_deg, yaw_deg = _apply_quat_euler(*q_vals)
+        latest_telemetry['q'] = [round(v, 5) for v in q_vals]
+        latest_telemetry['quaternion'] = latest_telemetry['q']
+        latest_telemetry['yaw_deg'] = round(yaw_deg, 1)
+        latest_telemetry['yaw'] = math.radians(yaw_deg)
+        latest_telemetry['mag_heading'] = math.radians(yaw_deg)
+        latest_telemetry['pitch_deg'] = round(pitch_deg, 1)
+        latest_telemetry['roll_deg'] = round(roll_deg, 1)
+    g_vals = [round(unpacked[6] / 16.0, 4), round(unpacked[7] / 16.0, 4), round(unpacked[8] / 16.0, 4)]
+    a_vals = [round(unpacked[9] / 1000.0, 4), round(unpacked[10] / 1000.0, 4), round(unpacked[11] / 1000.0, 4)]
+    latest_telemetry['g'] = g_vals
+    latest_telemetry['gyro'] = g_vals
+    latest_telemetry['a'] = a_vals
+    latest_telemetry['accel'] = a_vals
+
+    us0, us1 = int(unpacked[12]), int(unpacked[13])
+    t0, t1, t2, t3, t4 = int(unpacked[14]), int(unpacked[15]), int(unpacked[16]), int(unpacked[17]), int(unpacked[18])
+    latest_telemetry['us_l_mm'] = us0
+    latest_telemetry['us_r_mm'] = us1
+    latest_telemetry['ultra_mm'] = min(us0, us1) if (us0 >= 25 and us1 >= 25) else max(us0, us1)
+    latest_telemetry['tof_fl_mm'] = t0
+    latest_telemetry['tof_fr_mm'] = t1
+    latest_telemetry['tof_rl_mm'] = t2
+    latest_telemetry['tof_rr_mm'] = t3
+    latest_telemetry['tof_pt_mm'] = t4
+    latest_telemetry['tof_l_mm'] = t0
+    latest_telemetry['tof_r_mm'] = t1
+    if 15 <= t4 < 4000:
+        latest_telemetry['tof_mm'] = t4
+        latest_telemetry['tof_cm'] = round(t4 / 10.0, 1)
+    else:
+        latest_telemetry['tof_mm'] = None
+        latest_telemetry['tof_cm'] = None
+
+    wheels = [int(unpacked[19]), int(unpacked[20]), int(unpacked[21]), int(unpacked[22])]
+    latest_telemetry['w'] = wheels
+    latest_telemetry['wheel_speeds'] = wheels
+    latest_telemetry['pwm_fl'], latest_telemetry['pwm_fr'], latest_telemetry['pwm_rl'], latest_telemetry['pwm_rr'] = wheels
+    px_cm, py_cm = int(unpacked[23]), int(unpacked[24])
+    latest_telemetry['pos_x_cm'] = round(float(px_cm), 1)
+    latest_telemetry['pos_y_cm'] = round(float(py_cm), 1)
+    latest_telemetry['pos_x'] = round(px_cm / 100.0, 3)
+    latest_telemetry['pos_y'] = round(py_cm / 100.0, 3)
+    bat_mv = int(unpacked[25])
+    as_id = int(bat_mv & 0xFF)
+    as_info = AUTO_STATES.get(as_id, ("CLEAR CRUISE", "Full corridor clear cruise", "#00ff88"))
+    latest_telemetry['auto_state_id'] = as_id
+    latest_telemetry['auto_state_name'] = as_info[0]
+    latest_telemetry['auto_state_desc'] = as_info[1]
+    latest_telemetry['auto_state_color'] = as_info[2]
+    latest_telemetry['battery_v'] = round(((bat_mv >> 8) * 0.1), 1)
+    latest_telemetry['cal_flags'] = int(unpacked[26])
+    latest_telemetry['mag_coverage'] = int(unpacked[27])
+    _update_link_label(link_label, True, True)
+    run_host_slam_pipeline(imu_updated=True)
+    update_sensory_memory(
+        latest_telemetry['pos_x'], latest_telemetry['pos_y'], latest_telemetry['yaw_deg'],
+        latest_telemetry['ultra_mm'], latest_telemetry['tof_l_mm'], latest_telemetry['tof_r_mm']
+    )
+    if ros_node_bridge:
+        ros_node_bridge.publish_telemetry({
+            'q': latest_telemetry['q'], 'g': g_vals, 'a': a_vals, 'w': wheels, 'hd': latest_telemetry['yaw_deg']
+        })
+    return True
+
+def _ingest_mec_ext_38(pkt: bytes, link_label: str) -> bool:
+    if len(pkt) != 38 or pkt[0] != PKT_MAGIC_MEC or pkt[1] != PKT_TYPE_TELEM_EXT:
+        return False
+    unpacked = struct.unpack('<BB2H5H8HBBBBH', pkt)
+    us0, us1 = int(unpacked[2]), int(unpacked[3])
+    t0, t1, t2, t3, t4 = [int(v) for v in unpacked[4:9]]
+    cols = [int(v) for v in unpacked[9:17]]
+    mode_val = int(unpacked[17])
+    as_id = int(unpacked[18])
+    flags = int(unpacked[19])
+
+    latest_telemetry['us_l_mm'] = us0
+    latest_telemetry['us_r_mm'] = us1
+    latest_telemetry['ultra_mm'] = min(us0, us1) if (us0 >= 25 and us1 >= 25) else max(us0, us1)
+    latest_telemetry['tof_fl_mm'] = t0
+    latest_telemetry['tof_fr_mm'] = t1
+    latest_telemetry['tof_rl_mm'] = t2
+    latest_telemetry['tof_rr_mm'] = t3
+    latest_telemetry['tof_pt_mm'] = t4
+    latest_telemetry['tof_l_mm'] = t0
+    latest_telemetry['tof_r_mm'] = t1
+    if 15 <= t4 < 4000:
+        latest_telemetry['tof_mm'] = t4
+        latest_telemetry['tof_cm'] = round(t4 / 10.0, 1)
+    else:
+        latest_telemetry['tof_mm'] = None
+        latest_telemetry['tof_cm'] = None
+    c3_ok = bool(flags & FLAG_C3_BRIDGE)
+    rp_ok = bool(flags & FLAG_RP_ALIVE) if c3_ok else True
+    latest_telemetry['tof8_ok'] = bool(flags & FLAG_TOF8_OK) if rp_ok else False
+    latest_telemetry['crash_prot'] = not bool(flags & FLAG_CRASH_OFF)
+    latest_telemetry['tof8_cols'] = cols if rp_ok else [4000] * 8
+    if mode_val < 10 and rp_ok:
+        latest_telemetry['mode'] = mode_val
+        latest_telemetry['mode_name'] = MODE_NAMES.get(mode_val, f"Mode {mode_val}")
+    if rp_ok:
+        as_info = AUTO_STATES.get(as_id, ("CLEAR CRUISE", "Full corridor clear cruise", "#00ff88"))
+        latest_telemetry['auto_state_id'] = as_id
+        latest_telemetry['auto_state_name'] = as_info[0]
+        latest_telemetry['auto_state_desc'] = as_info[1]
+        latest_telemetry['auto_state_color'] = as_info[2]
+
+    _update_link_label(link_label, c3_ok, rp_ok)
+    run_host_slam_pipeline(imu_updated=False)
+    update_sensory_memory(
+        latest_telemetry['pos_x'], latest_telemetry['pos_y'], latest_telemetry['yaw_deg'],
+        latest_telemetry['ultra_mm'], latest_telemetry['tof_l_mm'], latest_telemetry['tof_r_mm']
+    )
+    return True
+
+def _ingest_ack_12(pkt: bytes, link_label: str) -> bool:
+    if len(pkt) != 12 or pkt[0] != PKT_MAGIC_MEC or pkt[1] != PKT_TYPE_ACK:
+        return False
+    _magic, _ptype, x_as, _y, _z, speed, mode_val, flags, arg_hdg, _seq = struct.unpack('<BBbbbBBBhH', pkt)
+    c3_ok = bool(flags & FLAG_C3_BRIDGE)
+    rp_ok = bool(flags & FLAG_RP_ALIVE) if c3_ok else True
+    if mode_val < 10 and rp_ok:
+        latest_telemetry['mode'] = int(mode_val)
+        latest_telemetry['mode_name'] = MODE_NAMES.get(int(mode_val), f"Mode {mode_val}")
+    if rp_ok:
+        as_id = int(x_as) & 0xFF
+        as_info = AUTO_STATES.get(as_id, ("CLEAR CRUISE", "Full corridor clear cruise", "#00ff88"))
+        latest_telemetry['auto_state_id'] = as_id
+        latest_telemetry['auto_state_name'] = as_info[0]
+        latest_telemetry['auto_state_desc'] = as_info[1]
+        latest_telemetry['auto_state_color'] = as_info[2]
+    latest_telemetry['speed'] = int(speed)
+    latest_telemetry['crash_prot'] = not bool(flags & FLAG_CRASH_OFF)
+    _update_link_label(link_label, c3_ok, rp_ok)
+    return True
+
+def process_binary_mecanum_bytes(raw: bytes, link_label: str = "S3-UDP") -> int:
+    """Parse one or more concatenated raw 0xA7 packets or 0xAA 0x55 rover_link frames."""
+    if not raw:
+        return 0
+    count = 0
+    idx = 0
+    n = len(raw)
+    while idx < n:
+        if raw[idx] == 0xAA and (idx + 6) <= n and raw[idx + 1] == 0x55:
+            msg_type = raw[idx + 2]
+            plen = raw[idx + 3]
+            flen = plen + 6
+            if plen <= 64 and (idx + flen) <= n:
+                exp_crc = (raw[idx + 4 + plen] << 8) | raw[idx + 5 + plen]
+                if _rover_crc16(raw[idx + 2:idx + 4 + plen]) == exp_crc:
+                    payload = raw[idx + 4:idx + 4 + plen]
+                    if msg_type == 0x02 and plen == 54 and _ingest_telem_54(payload, link_label):
+                        count += 1
+                    elif msg_type == 0x02 and plen == 46 and _ingest_telem_46(payload, link_label):
+                        count += 1
+                    elif msg_type == MSG_TOF8 and plen == 20:
+                        cols = list(struct.unpack('<8HBBH', payload))
+                        tof8_ok = bool(cols[8])
+                        latest_telemetry['tof8_ok'] = tof8_ok
+                        if tof8_ok:
+                            latest_telemetry['tof8_cols'] = cols[:8]
+                            valid_cols = [v for v in cols[:8] if 15 <= v < 4000]
+                            if valid_cols:
+                                min_f = min(valid_cols)
+                                latest_telemetry['tof_pt_mm'] = min_f
+                                latest_telemetry['tof_mm'] = min_f
+                                latest_telemetry['tof_cm'] = round(min_f / 10.0, 1)
+                        else:
+                            latest_telemetry['tof8_cols'] = [4000] * 8
+                            latest_telemetry['tof_pt_mm'] = 0
+                            latest_telemetry['tof_mm'] = None
+                            latest_telemetry['tof_cm'] = None
+                        mode_val = int(cols[9])
+                        if mode_val < 10:
+                            latest_telemetry['mode'] = mode_val
+                            latest_telemetry['mode_name'] = MODE_NAMES.get(mode_val, f"Mode {mode_val}")
+                        _update_link_label(link_label, True, True)
+                        run_host_slam_pipeline(imu_updated=False)
+                        count += 1
+                    elif plen == 38 and len(payload) >= 2 and payload[0] == PKT_MAGIC_MEC and payload[1] == PKT_TYPE_TELEM_EXT and _ingest_mec_ext_38(payload, link_label):
+                        count += 1
+                    elif msg_type == 0x06 and plen == 12 and _ingest_ack_12(payload, link_label):
+                        count += 1
+                idx += flen
+                continue
+        if raw[idx] == PKT_MAGIC_MEC and (idx + 2) <= n:
+            ptype = raw[idx + 1]
+            if ptype == PKT_TYPE_TELEM and (idx + 46) <= n and _ingest_telem_46(raw[idx:idx + 46], link_label):
+                count += 1
+                idx += 46
+                continue
+            if ptype == PKT_TYPE_TELEM_EXT and (idx + 38) <= n and _ingest_mec_ext_38(raw[idx:idx + 38], link_label):
+                count += 1
+                idx += 38
+                continue
+            if ptype == PKT_TYPE_ACK and (idx + 12) <= n and _ingest_ack_12(raw[idx:idx + 12], link_label):
+                count += 1
+                idx += 12
+                continue
+        idx += 1
+    return count
+
+class MecanumStreamDecoder:
+    """Streaming decoder for mixed USB Serial (0xAA 0x55 frames, raw 0xA7 pkts, and ASCII lines)."""
+    def __init__(self, link_label: str = "S3-COM"):
+        self.buf = bytearray()
+        self.link_label = link_label
+
+    def feed(self, chunk: bytes) -> int:
+        if not chunk:
+            return 0
+        self.buf.extend(chunk)
+        parsed = 0
+        while len(self.buf) >= 2:
+            b0 = self.buf[0]
+            if b0 == 0xAA:
+                if self.buf[1] != 0x55:
+                    del self.buf[0]
+                    continue
+                if len(self.buf) < 4:
+                    break
+                plen = self.buf[3]
+                if plen > 64:
+                    del self.buf[0]
+                    continue
+                need = plen + 6
+                if len(self.buf) < need:
+                    break
+                frame = bytes(self.buf[:need])
+                parsed += process_binary_mecanum_bytes(frame, self.link_label)
+                del self.buf[:need]
+            elif b0 == PKT_MAGIC_MEC:
+                ptype = self.buf[1]
+                need = 46 if ptype == PKT_TYPE_TELEM else (38 if ptype == PKT_TYPE_TELEM_EXT else (12 if ptype == PKT_TYPE_ACK else 0))
+                if need == 0:
+                    del self.buf[0]
+                    continue
+                if len(self.buf) < need:
+                    break
+                pkt = bytes(self.buf[:need])
+                parsed += process_binary_mecanum_bytes(pkt, self.link_label)
+                del self.buf[:need]
+            elif b0 < 0x80:
+                nl = self.buf.find(b'\n')
+                if nl < 0:
+                    if len(self.buf) > 256:
+                        self.buf.clear()
+                    break
+                line_bytes = bytes(self.buf[:nl + 1])
+                del self.buf[:nl + 1]
+                line = line_bytes.decode('utf-8', errors='ignore').strip()
+                if line.startswith(("R,", "TOF8,", "O,", "ROVER_MODE:", "G,")):
+                    process_rover_payload(line, link_label=self.link_label)
+                    parsed += 1
+            else:
+                del self.buf[0]
+        return parsed
+
+
 def udp_listener_thread():
     """Ultra-low latency non-blocking UDP receiver on port 8888 (<1ms)."""
+    global last_rover_addr, last_udp_packet_time, s3_bridge_ip, s3_bridge_udp_port, last_s3_rx_time
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
@@ -766,8 +1417,30 @@ def udp_listener_thread():
     while True:
         try:
             data, addr = sock.recvfrom(2048)
-            global last_rover_addr
-            last_rover_addr = addr
+            if not data:
+                continue
+            if data.startswith(b"MECANUM_DISCOVER"):
+                if addr and not _is_self_ip(addr[0]):
+                    s3_bridge_ip = addr[0]
+                    s3_bridge_udp_port = 14550
+                    latest_telemetry["s3_bridge_ip"] = s3_bridge_ip
+                    try:
+                        sock.sendto(b"MECANUM_HUB_ACK", addr)
+                    except Exception:
+                        pass
+                continue
+            if addr and not _is_self_ip(addr[0]):
+                last_rover_addr = addr
+            if data[0] == PKT_MAGIC_MEC or data.startswith(b"\xAA\x55"):
+                now_t = time.time()
+                last_udp_packet_time = now_t
+                if addr and not _is_self_ip(addr[0]) and addr[1] == 14550:
+                    s3_bridge_ip = addr[0]
+                    s3_bridge_udp_port = 14550
+                    last_s3_rx_time = now_t
+                    latest_telemetry["s3_bridge_ip"] = s3_bridge_ip
+                process_binary_mecanum_bytes(data, link_label="S3-UDP")
+                continue
             process_rover_payload(data.decode('utf-8', errors='ignore'), link_label="UDP")
         except socket.timeout:
             continue
@@ -775,24 +1448,129 @@ def udp_listener_thread():
             pass
 
 
-async def fallback_http_polling_loop():
-    """Safe fallback HTTP poller (2Hz) only when UDP packets are silent for >1.5s."""
-    loop = asyncio.get_event_loop()
-    def fetch():
+def _scan_lan_for_mecanum_s3() -> Optional[str]:
+    """Fast port-80 probe for S3 Remote running in DEV_ROVER ('mecanum_s3') mode."""
+    prefixes: List[str] = []
+    local_ip = ""
+    try:
+        probe_s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            req = urllib.request.Request('http://192.168.0.101/telem', headers={'Connection': 'close'})
-            with urllib.request.urlopen(req, timeout=0.85) as r:
-                return r.read().decode('utf-8')
+            probe_s.connect(("8.8.8.8", 80))
+            local_ip = probe_s.getsockname()[0]
+        except OSError:
+            probe_s.connect(("192.168.0.1", 80))
+            local_ip = probe_s.getsockname()[0]
+        finally:
+            probe_s.close()
+        if local_ip and not local_ip.startswith(("127.", "169.254.")):
+            parts = local_ip.split(".")
+            if len(parts) == 4:
+                prefixes.append(".".join(parts[:3]))
+    except OSError:
+        pass
+    if not prefixes:
+        return None
+    ips = [f"{prefixes[0]}.{i}" for i in range(2, 255) if f"{prefixes[0]}.{i}" != local_ip]
+
+    def _probe_port80(ip: str) -> Optional[str]:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(0.18)
+        try:
+            if s.connect_ex((ip, 80)) == 0:
+                return ip
+        except OSError:
+            pass
+        finally:
+            s.close()
+        return None
+
+    open_ips: List[str] = []
+    with ThreadPoolExecutor(max_workers=32) as pool:
+        for res in pool.map(_probe_port80, ips):
+            if res:
+                open_ips.append(res)
+
+    for ip in open_ips:
+        try:
+            req = urllib.request.Request(f"http://{ip}/status", headers={"Connection": "close"})
+            with urllib.request.urlopen(req, timeout=0.35) as r:
+                if r.status == 200:
+                    info = json.loads(r.read(1024).decode("utf-8", errors="ignore"))
+                    if info.get("ok") and info.get("hostname") == "mecanum_s3":
+                        return ip
+        except Exception:
+            continue
+    return None
+
+
+async def fallback_http_polling_loop():
+    """S3 Remote HTTP bridge + LAN discovery fallback when UDP 8888 is silent."""
+    global s3_bridge_ip, _last_s3_scan_ts
+    loop = asyncio.get_event_loop()
+
+    def exchange_s3(ip: str) -> Optional[bytes]:
+        cmds: List[bytes] = []
+        with s3_http_cmd_lock:
+            while s3_http_cmd_queue:
+                cmds.append(s3_http_cmd_queue.popleft())
+        for pkt in cmds:
+            try:
+                req = urllib.request.Request(
+                    f"http://{ip}/cmd",
+                    data=pkt,
+                    headers={"Content-Type": "application/octet-stream", "Connection": "close"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=0.25) as _:
+                    pass
+            except Exception:
+                break
+        try:
+            req = urllib.request.Request(f"http://{ip}/telemetry.bin", headers={"Connection": "close"})
+            with urllib.request.urlopen(req, timeout=0.45) as r:
+                if r.status == 200:
+                    return r.read(512)
+                return b""
+        except urllib.error.HTTPError as he:
+            if he.code == 204:
+                return b""
+            return None
         except Exception:
             return None
 
+    fail_streak = 0
+    pinned_ip = os.environ.get("S3_REMOTE_IP") or None
     while True:
-        # If UDP is actively streaming, keep HTTP polling asleep (zero load on ESP32)
-        if time.time() - last_udp_packet_time > 3.0:
-            raw = await loop.run_in_executor(None, fetch)
-            if raw:
-                process_rover_payload(raw, link_label="HTTP")
-        await asyncio.sleep(3.0)
+        with s3_serial_lock:
+            serial_active = s3_serial_conn is not None
+        if serial_active or (time.time() - last_udp_packet_time <= 1.2):
+            fail_streak = 0
+            await asyncio.sleep(0.25)
+            continue
+
+        if not s3_bridge_ip and (time.time() - _last_s3_scan_ts) >= 8.0:
+            _last_s3_scan_ts = time.time()
+            found_ip = await loop.run_in_executor(None, _scan_lan_for_mecanum_s3)
+            if found_ip:
+                s3_bridge_ip = found_ip
+                latest_telemetry["s3_bridge_ip"] = found_ip
+                fail_streak = 0
+
+        if s3_bridge_ip:
+            raw = await loop.run_in_executor(None, exchange_s3, s3_bridge_ip)
+            if raw is None:
+                fail_streak += 1
+                if not pinned_ip and fail_streak >= 15:
+                    s3_bridge_ip = None
+                    latest_telemetry["s3_bridge_ip"] = None
+                    fail_streak = 0
+            else:
+                fail_streak = 0
+                if raw:
+                    process_binary_mecanum_bytes(raw, link_label="S3-HTTP")
+            await asyncio.sleep(0.06)
+        else:
+            await asyncio.sleep(0.5)
 
 
 async def poll_pi_cam_loop():
@@ -890,7 +1668,18 @@ async def get_index():
 
 @app.get("/api/telemetry")
 async def get_telemetry_snapshot():
+    _expire_stale_mec_link()
     return JSONResponse(latest_telemetry)
+
+
+@app.get("/api/slam/state")
+async def get_slam_state():
+    return JSONResponse({
+        "slam_pose": latest_telemetry.get("slam_pose", {}),
+        "vqf": latest_telemetry.get("vqf", {}),
+        "mppi_hint": latest_telemetry.get("mppi_hint", {}),
+        "slam_dots": host_slam.occupied_points(max_pts=128) if host_slam is not None else [],
+    })
 
 
 @app.get("/api/fleet/config")
@@ -974,7 +1763,7 @@ async def set_or_get_pi_cam_resolution(res: str = None):
     global current_pi_cam_resolution
     if res:
         current_pi_cam_resolution = res
-        logger.info(f"[CAMERA] Set active resolution to {res}")
+        print(f"[CAMERA] Set active resolution to {res}")
         for ip in PI_CAM_IPS:
             try:
                 req = urllib.request.Request(f"http://{ip}:8081/set_resolution?res={res}", headers={"Connection": "close"})
@@ -986,6 +1775,139 @@ async def set_or_get_pi_cam_resolution(res: str = None):
 
 
 
+@app.get("/api/s3/status")
+async def get_s3_bridge_status():
+    _expire_stale_mec_link()
+    return JSONResponse({
+        "ok": True,
+        "s3_bridge_ip": s3_bridge_ip,
+        "serial_port": s3_serial_port_name,
+        "c3_linked": bool(latest_telemetry.get("c3_linked", False)),
+        "rp_alive": bool(latest_telemetry.get("rp_alive", False)),
+        "link_type": latest_telemetry.get("link_type", ""),
+    })
+
+def _open_s3_serial(port_name: str, baud: int = 115200) -> Tuple[bool, str]:
+    global s3_serial_conn, s3_serial_port_name, s3_serial_thread
+    try:
+        import serial  # type: ignore
+        import serial.tools.list_ports  # type: ignore
+    except ImportError:
+        return False, "pyserial not installed"
+
+    target = (port_name or "").strip()
+    if not target or target.lower() == "auto":
+        ports = list(serial.tools.list_ports.comports())
+        for p in ports:
+            desc = f"{p.description or ''} {p.manufacturer or ''}".lower()
+            if any(k in desc for k in ("esp32", "s3", "usb jtag", "cp210", "ch340", "pico")):
+                target = p.device
+                break
+        if not target and ports:
+            target = ports[0].device
+    if not target:
+        return False, "No serial ports detected"
+
+    _close_s3_serial()
+    try:
+        conn = serial.Serial(target, baudrate=int(baud), timeout=0.05, write_timeout=0.1)
+    except Exception as exc:
+        return False, f"Failed opening {target}: {exc}"
+
+    with s3_serial_lock:
+        s3_serial_conn = conn
+        s3_serial_port_name = target
+        latest_telemetry["serial_port"] = target
+    s3_serial_stop_evt.clear()
+
+    def _reader_loop():
+        dec = MecanumStreamDecoder(link_label=f"S3-COM:{target}")
+        last_ping_t = 0.0
+        my_conn = conn
+        while not s3_serial_stop_evt.is_set():
+            chunk = b""
+            try:
+                now_t = time.time()
+                with s3_serial_lock:
+                    if s3_serial_conn is not my_conn:
+                        break
+                    if (now_t - last_ping_t) >= 2.0:
+                        last_ping_t = now_t
+                        ping_pkt = _pack_rover_pkt(
+                            PKT_TYPE_PING, 0, 0, 0,
+                            int(latest_telemetry.get("speed", 50)),
+                            int(latest_telemetry.get("mode", 0)),
+                            0 if latest_telemetry.get("crash_prot", True) else FLAG_CRASH_OFF,
+                            0,
+                        )
+                        my_conn.write(_pack_rover_link_frame(MSG_ROVER_CMD, ping_pkt))
+                    waiting = my_conn.in_waiting
+                    if waiting > 0:
+                        chunk = my_conn.read(min(512, waiting))
+                if chunk:
+                    dec.feed(chunk)
+                else:
+                    time.sleep(0.005)
+            except Exception:
+                with s3_serial_lock:
+                    if s3_serial_conn is my_conn:
+                        s3_serial_stop_evt.set()
+                        try:
+                            my_conn.close()
+                        except Exception:
+                            pass
+                        s3_serial_conn = None
+                        s3_serial_port_name = None
+                        latest_telemetry["serial_port"] = None
+                break
+
+    s3_serial_thread = threading.Thread(target=_reader_loop, daemon=True)
+    s3_serial_thread.start()
+    return True, f"Connected to {target}"
+
+def _close_s3_serial():
+    global s3_serial_conn, s3_serial_port_name, s3_serial_thread
+    s3_serial_stop_evt.set()
+    with s3_serial_lock:
+        if s3_serial_conn is not None:
+            try:
+                s3_serial_conn.close()
+            except Exception:
+                pass
+            s3_serial_conn = None
+        s3_serial_port_name = None
+        latest_telemetry["serial_port"] = None
+        prev_thread = s3_serial_thread
+        s3_serial_thread = None
+    if prev_thread is not None and prev_thread is not threading.current_thread() and prev_thread.is_alive():
+        prev_thread.join(timeout=0.5)
+
+@app.get("/api/serial/ports")
+async def list_serial_ports():
+    try:
+        import serial.tools.list_ports  # type: ignore
+        ports = [
+            {"device": p.device, "description": p.description or "", "hwid": p.hwid or ""}
+            for p in serial.tools.list_ports.comports()
+        ]
+        return JSONResponse({"ok": True, "ports": ports, "active_port": s3_serial_port_name})
+    except ImportError:
+        return JSONResponse({"ok": False, "ports": [], "error": "pyserial not installed"})
+
+@app.post("/api/serial/connect")
+async def connect_serial_port(payload: Dict[str, Any]):
+    port = str(payload.get("port", "auto"))
+    baud = int(payload.get("baud", 115200))
+    ok, msg = _open_s3_serial(port, baud)
+    return JSONResponse({"ok": ok, "message": msg, "port": s3_serial_port_name}, status_code=(200 if ok else 400))
+
+@app.post("/api/serial/disconnect")
+async def disconnect_serial_port():
+    _close_s3_serial()
+    return JSONResponse({"ok": True})
+
+
+@app.websocket("/ws")
 @app.websocket("/ws/telemetry")
 async def websocket_telemetry_endpoint(websocket: WebSocket):
     await websocket.accept()
@@ -1001,11 +1923,16 @@ async def websocket_telemetry_endpoint(websocket: WebSocket):
                     vx_val = float(data.get("vx", 0.0))
                     vy_val = float(data.get("vy", 0.0))
                     vz_val = float(data.get("vz", 0.0))
-                    spd_val = int(data.get("speed", 70))
-                    mode_val = int(data.get("mode", latest_telemetry.get("mode", 0)))
-                    flags_val = int(data.get("flags", 0))
+                    spd_val = max(0, min(100, int(data.get("speed", 70))))
+                    mode_val = max(0, min(9, int(data.get("mode", latest_telemetry.get("mode", 0)))))
+                    if "flags" in data:
+                        flags_val = int(data["flags"])
+                    else:
+                        cp = bool(data.get("crash_prot", latest_telemetry.get("crash_prot", True)))
+                        latest_telemetry["crash_prot"] = cp
+                        flags_val = 0 if cp else FLAG_CRASH_OFF
 
-                    # 1. Forward directly to rover over low-latency UDP (<1ms)
+                    # 1. Forward directly to rover / S3 Remote over USB Serial / UDP / HTTP
                     send_rover_drive_packet(vx_val, vy_val, vz_val, spd_val, mode_val, flags_val)
 
                     # 2. Publish to ROS 2 topic bus
@@ -1024,32 +1951,26 @@ async def websocket_telemetry_endpoint(websocket: WebSocket):
                         ros_node_bridge.pub_pan_tilt.publish(pt_msg)
 
                 elif msg_type == "set_mode":
-                    mode_val = int(data.get("mode", 1))
-                    global rover_cmd_seq
-                    rover_cmd_seq = (rover_cmd_seq + 1) & 0xFFFF
-                    pkt = struct.pack('<BBbbbBBhH', 0xA7, 5, 0, 0, 0, 70, mode_val, 0, 0, rover_cmd_seq)
-                    targets = set()
-                    if last_rover_addr:
-                        targets.add((last_rover_addr[0], 8888))
-                    targets.add(("192.168.0.105", 8888))
-                    targets.add(("192.168.0.101", 8888))
-                    for target in targets:
-                        try:
-                            udp_cmd_sock.sendto(pkt, target)
-                        except Exception:
-                            pass
-
-
+                    mode_val = max(0, min(9, int(data.get("mode", 1))))
+                    crash_prot = bool(data.get("crash_prot", latest_telemetry.get("crash_prot", True)))
+                    latest_telemetry["crash_prot"] = crash_prot
+                    flags_val = 0 if crash_prot else FLAG_CRASH_OFF
+                    spd_val = max(0, min(100, int(data.get("speed", latest_telemetry.get("speed", 70)))))
+                    pkt = _pack_rover_pkt(PKT_TYPE_MODE, 0, 0, 0, spd_val, mode_val, flags_val, 0)
+                    _send_rover_raw_packet(pkt)
 
                     if ros_node_bridge and rclpy:
                         m_msg = UInt8()
                         m_msg.data = mode_val
                         ros_node_bridge.pub_mode.publish(m_msg)
                     latest_telemetry["mode"] = mode_val
+                    latest_telemetry["speed"] = spd_val
                     latest_telemetry["mode_name"] = MODE_NAMES.get(mode_val, "Custom")
 
                 elif msg_type == "estop":
-                    send_rover_drive_packet(0.0, 0.0, 0.0, 0, 0, 0)
+                    flags_val = 0 if latest_telemetry.get("crash_prot", True) else FLAG_CRASH_OFF
+                    pkt = _pack_rover_pkt(PKT_TYPE_STOP, 0, 0, 0, 0, 0, flags_val, 0)
+                    _send_rover_raw_packet(pkt)
                     if ros_node_bridge and rclpy:
                         cmd_msg = Twist()
                         ros_node_bridge.pub_teleop.publish(cmd_msg)
@@ -1058,6 +1979,17 @@ async def websocket_telemetry_endpoint(websocket: WebSocket):
                     latest_telemetry["mode"] = 0
                     latest_telemetry["mode_name"] = MODE_NAMES.get(0, "Normal")
 
+                elif msg_type in ("heading_reset", "reset_heading"):
+                    flags_val = 0 if latest_telemetry.get("crash_prot", True) else FLAG_CRASH_OFF
+                    pkt = _pack_rover_pkt(PKT_TYPE_HEADING_RESET, 0, 0, 0, 0, latest_telemetry.get("mode", 0), flags_val, 0)
+                    _send_rover_raw_packet(pkt)
+
+                elif msg_type == "calib":
+                    cal_cmd = max(1, min(5, int(data.get("cmd", 5))))
+                    flags_val = 0 if latest_telemetry.get("crash_prot", True) else FLAG_CRASH_OFF
+                    pkt = _pack_rover_pkt(PKT_TYPE_CALIB, 0, 0, 0, 0, latest_telemetry.get("mode", 0), flags_val, cal_cmd)
+                    _send_rover_raw_packet(pkt)
+
                 elif msg_type == "pan_tilt":
                     pan_val = float(data.get("pan", 1500.0))
                     tilt_val = float(data.get("tilt", 1500.0))
@@ -1065,9 +1997,9 @@ async def websocket_telemetry_endpoint(websocket: WebSocket):
                     latest_telemetry["tilt"] = int(tilt_val)
                     gcmd = f"G,{int(pan_val)},{int(tilt_val)}\n".encode("ascii")
                     targets = set()
-                    if last_rover_addr:
+                    if last_rover_addr and not _is_self_ip(last_rover_addr[0]):
                         targets.add((last_rover_addr[0], 8888))
-                    targets.add(("192.168.0.105", 8888))
+                    targets.add((active_pi_cam_ip, 8888))
                     targets.add(("192.168.0.101", 8888))
                     for target in targets:
                         try:
@@ -1088,9 +2020,20 @@ async def websocket_telemetry_endpoint(websocket: WebSocket):
     except Exception:
         active_connections.discard(websocket)
 
+def _expire_stale_mec_link(now_t: Optional[float] = None):
+    if now_t is None:
+        now_t = time.time()
+    if last_mec_rx_time > 0.0 and (now_t - last_mec_rx_time) > 2.5:
+        if latest_telemetry.get("c3_linked") or latest_telemetry.get("rp_alive"):
+            latest_telemetry["c3_linked"] = False
+            latest_telemetry["rp_alive"] = False
+            latest_telemetry["link_type"] = "Offline (Link Timeout)"
+            _clear_stale_sensor_telemetry()
+
 async def broadcast_telemetry_loop():
     """Broadcasts 20Hz updates to all connected web clients."""
     while True:
+        _expire_stale_mec_link()
         if active_connections:
             payload = json.dumps(latest_telemetry)
             disconnected = []
@@ -1108,6 +2051,11 @@ async def on_startup():
     # Start high-speed UDP background listener
     t = threading.Thread(target=udp_listener_thread, daemon=True)
     t.start()
+
+    env_serial = os.environ.get("MECANUM_SERIAL_PORT")
+    if env_serial:
+        ok, msg = _open_s3_serial(env_serial)
+        print(f"[HUB] MECANUM_SERIAL_PORT={env_serial} -> {msg}")
 
     # Start broadcast, fallback poller, and ROS 2 autonomy engine
     asyncio.create_task(broadcast_telemetry_loop())
